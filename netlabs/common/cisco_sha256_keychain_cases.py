@@ -349,8 +349,16 @@ def assess(trial, spec, packets):
     case = spec['objective']
     windows = trial.windows
     addr = {n: spec['nodes'][n]['address'] for n in NODES}
+    # INIT and route-update windows include traffic emitted while configuration
+    # is being applied. Key-selection / receive-policy checks instead use only
+    # traffic emitted after the IOS configuration command completed.
+    post_change = {'negative', 'recovery', 'roll1', 'roll2'}
+    if any('settled' not in data for phase, data in windows.items()
+           if phase in post_change):
+        return result('BLOCKED', reason='post-configuration capture boundary missing'), {}
     profiles = {phase: keywire.window(packets, set(addr.values()),
-                                    data['start'], data['end'])
+                                    data['settled'] if phase in post_change
+                                    else data['start'], data['end'])
                 for phase, data in windows.items()}
 
     def state(phase, node, label):

@@ -433,6 +433,11 @@ run_live() {
 
     if [[ "$layout" == grouped ]]; then
         files+=("netlabs/test/$group/$name")
+        # SHA256 keychain interoperability reuses Stage A's driver and wire
+        # analyzer. The remote workspace normally excludes sibling scenarios.
+        if [[ "$group" == rtp && "$name" == 2R-sha256-keychain-interop ]]; then
+            files+=(netlabs/test/rtp/2R-sha256-cisco)
+        fi
         if [[ "$group" == package ]]; then
             files+=(linux/test/test_systemd_package.py linux/packaging/verify-deb.sh
                     "dist/$PACKAGE_NEW")
@@ -631,8 +636,18 @@ write_summary() {
     dir="$REMOTE_REPO_ROOT/logs/netlab"
     mkdir -p "$dir"
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-    out="$(mktemp "$dir/batch-${suite}-${stamp}-XXXXXXXX.json")"
-    rows="$(mktemp "$dir/.batch-records-XXXXXXXX")"
+    # BSD mktemp only randomizes trailing Xs. Create the unique name first,
+    # then add the .json extension used by report discovery and cleanup.
+    out="$(mktemp "$dir/batch-${suite}-${stamp}-XXXXXXXX")" || return 1
+    if ! mv "$out" "$out.json"; then
+        rm -f -- "$out"
+        return 1
+    fi
+    out="$out.json"
+    rows="$(mktemp "$dir/.batch-records-XXXXXXXX")" || {
+        rm -f -- "$out"
+        return 1
+    }
     printf '%s' "$RESULT_ROWS" >"$rows"
     if ! python3 - "$suite" "$out" "$rows" "$PASSED" "$FAILED" "$BLOCKED" <<'PYJSON'
 import datetime

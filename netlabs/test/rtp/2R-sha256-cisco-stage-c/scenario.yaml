@@ -8,7 +8,6 @@ password: LabSHA256Secret
 keychain: OE05SHA
 keys:
   17: LabSHA256Key17
-  18: LabSHA256Key18
 probe_seconds: 18
 nodes:
   oe:
@@ -19,4 +18,4 @@ nodes:
     ipv4: 10.44.53.2
     router_id: 10.255.0.2
     ipv6_route: 2001:db8:4473:ff::2/128
-objectives: [SHA-05, SHA-06, SHA-07, SHA-08, SHA-09]
+objectives: [SHA-05, SHA-06, SHA-09]

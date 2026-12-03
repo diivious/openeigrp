@@ -63,7 +63,7 @@ def test_scenario_is_two_cisco_and_auth_configuration_is_delayed():
     driver.validate(fixture(), topology())
     assert all(node['device'] == 'csr' for node in topology()['nodes'].values())
     assert all('config' not in node for node in topology()['nodes'].values())
-    assert len(driver.CASES) == 6
+    assert driver.CASES == ('KC-01', 'KC-02')
 
 
 def test_reject_unsupported_topology():
@@ -164,7 +164,7 @@ def test_assessment_never_claims_unrun_receive_trials(tmp_path):
     report = {'objectives': {}}
     # No actual windows/capture; even a manually supplied direct profile cannot
     # be turned into a keychain receive PASS without the later phases.
-    driver.assess(report, [], {}, spec, configs={}, failures=None)
+    driver.assess(report, [], {}, spec, configs={}, digests={})
     assert all(v['status'] != 'PASS' for v in report['objectives'].values())
 
 
@@ -183,145 +183,151 @@ def test_experiment_failure_does_not_advance_phases(tmp_path, monkeypatch):
     assert exp.windows['direct']['error'] == 'Cisco config rejected'
 
 
-def synthetic_evidence(omit_ack=False, keep_wrong_peer=False):
-    phases = ('direct', 'direct-routes', 'matching', 'matching-route',
-              'direct-mismatch', 'direct-restore', 'wrong-secret',
-              'secret-recovery', 'id-mismatch', 'id-recovery',
-              'expired-accept', 'accept-recovery', 'overlap',
-              'roll-csr1', 'roll-csr2', 'roll-route')
-    sources = ('10.44.53.1', '10.44.53.2')
-    records, windows, configs = [], {}, {}
-    for idx, phase in enumerate(phases):
-        start = idx * 20
-        up = phase not in ('wrong-secret', 'id-mismatch', 'expired-accept')
-        if keep_wrong_peer and phase == 'wrong-secret':
-            up = True
-        windows[phase] = dict(start=start, end=start + 10,
-                              observed_peers={'csr1': up, 'csr2': up},
-                              observed_routes={'csr1': up, 'csr2': up})
+CONTROL = Path(__file__).parent / 'fixtures/csr1000v-sha256-direct-keychain-control.pcap'
+CONTROL_META = Path(__file__).parent / 'fixtures/csr1000v-sha256-direct-keychain-control.json'
+
+
+def actual_evidence():
+    cfg = fixture()
+    meta = json.loads(CONTROL_META.read_text())
+    sources = {cfg['nodes'][n]['address'] for n in driver.NODES}
+    records = kw.analyze(CONTROL, {'direct': cfg['password'],
+                         'key17': cfg['keys'][17]}, sources)
+    digest = driver.digest_evidence(CONTROL, meta['windows'], cfg)
+    configs = {tuple(key.split('-', 1)): value for key, value in meta['configs'].items()}
+    return records, meta['windows'], configs, digest
+
+
+def assessed():
+    records, windows, configs, digest = actual_evidence()
+    report = {'objectives': {}}
+    driver.assess(report, records, windows, fixture(), configs=configs,
+                  digests=digest)
+    return report, records, windows, configs, digest
+
+
+def test_captured_cisco_control_passes_both_strict_objectives():
+    report, *_ = assessed()
+    assert {k: v['status'] for k, v in report['objectives'].items()} == \
+           {'KC-01': 'PASS', 'KC-02': 'PASS'}
+    for phase in ('direct', 'matching'):
         for node in driver.NODES:
-            secret = 'LabSHA256Wrong17' if phase == 'wrong-secret' and node == 'csr2' \
-                     else 'LabSHA256Key17'
-            send17 = '00:00:00 Jan 1 2000 00:00:00 Jan 2 2000' if (
-                (phase == 'id-mismatch' and node == 'csr2') or
-                (phase == 'roll-csr1' and node == 'csr1') or
-                (phase in ('roll-csr2', 'roll-route'))) else '00:00:00 Jan 1 2020 infinite'
-            accept17 = '00:00:00 Jan 1 2000 00:00:00 Jan 2 2000' if (
-                phase == 'expired-accept' and node == 'csr2') else '00:00:00 Jan 1 2020 infinite'
-            configs[(phase, node)] = (
-                'key chain OE05C2C\n'
-                f' key 17\n  key-string {secret}\n'
-                f'   accept-lifetime {accept17}\n'
-                f'   send-lifetime {send17}\n'
-                ' key 18\n  key-string LabSHA256Key18\n'
-                '   accept-lifetime 00:00:00 Jan 1 2020 infinite\n'
-                '   send-lifetime 00:00:00 Jan 1 2020 infinite\n'
-                '!\nauthentication mode hmac-sha-256 0 password\n'
-                'authentication key-chain OE05C2C\n')
-        for node, src in zip(driver.NODES, sources):
-            keyid = (0 if phase.startswith('direct') else
-                     18 if phase in ('roll-csr2', 'roll-route') or
-                             (phase == 'roll-csr1' and node == 'csr1') or
-                             (phase == 'id-mismatch' and node == 'csr2') else 17)
-            keystr = ('LabSHA256Secret' if keyid == 0 else
-                      'LabSHA256Key18' if keyid == 18 else 'LabSHA256Key17')
-            for offset in (1, 2):
-                raw = packet(src, keyid=keyid, secret=keystr)
-                records.append(kw.inspect_packet(raw, src, '224.0.0.10',
-                    start + offset, len(records) + 1,
-                    {'direct': 'LabSHA256Secret', 'key17': 'LabSHA256Key17',
-                     'key18': 'LabSHA256Key18'}))
-    for phase, keyid, secret in (('direct-routes', 0, 'LabSHA256Secret'),
-                                  ('matching-route', 17, 'LabSHA256Key17'),
-                                  ('roll-route', 18, 'LabSHA256Key18')):
-        if omit_ack and phase == 'roll-route':
-            continue
-        last = windows[phase]['start']
-        for index, src in enumerate(sources):
-            peer = sources[1-index]
-            for when, sender, target, payload in (
-                (last + 3 + index, src, '224.0.0.10', packet(src, keyid=keyid,
-                    secret=secret, opcode=1, rtp=101+index, route=True)),
-                (last + 6 + index, peer, src, packet(peer, keyid=keyid,
-                    secret=secret, ack=101+index))):
-                records.append(kw.inspect_packet(payload, sender, target,
-                                                 when, len(records) + 1,
-                                                 {'key18': 'LabSHA256Key18', 'key17': 'LabSHA256Key17',
-                                                  'direct': 'LabSHA256Secret'}))
-    return records, windows, configs
+            acks = report['route_acks'][phase][node]
+            assert acks['route_updates'] >= 1
+            assert acks['acknowledged'] >= 1
 
 
-def test_assess_full_cisco_dual_router_evidence():
-    records, windows, configs = synthetic_evidence()
-    report = {'objectives': {}}
-    driver.assess(report, records, windows, fixture(), configs=configs, failures=None)
-    assert {case: item['status'] for case, item in report['objectives'].items()} == \
-           dict.fromkeys(driver.CASES, 'PASS')
-    assert report['post_roll_route_acks']['csr1']['acknowledged'] > 0
-    assert report['post_roll_route_acks']['csr2']['acknowledged'] > 0
+def test_capture_reports_independent_hmac_errors():
+    from copy import deepcopy
+    report, records, windows, configs, digest = assessed()
+    tampered = deepcopy(digest)
+    tampered['matching']['10.44.53.1']['bad'] += 1
+    failed = {'objectives': {}}
+    driver.assess(failed, records, windows, fixture(), configs=configs,
+                  digests=tampered)
+    assert failed['objectives']['KC-02']['status'] == 'FAIL'
+    assert failed['objectives']['KC-01']['status'] == 'PASS'
 
 
-def test_assess_rejects_missing_rollover_ack():
-    records, windows, configs = synthetic_evidence(omit_ack=True)
-    report = {'objectives': {}}
-    driver.assess(report, records, windows, fixture(), configs=configs, failures=None)
-    assert report['objectives']['KC-01']['status'] == 'PASS'
-    assert report['objectives']['KC-06']['status'] == 'FAIL'
+def test_bad_hmac_with_recomputed_checksum_is_rejected():
+    import cisco_sha256_keychain_derive as derive
+    keychain = fixture()
+    raw = None
+    source = None
+    for entry in derive.pcap_packets(CONTROL):
+        check = derive.verify(entry['packet'], entry['source'], keychain['password'],
+                              {'17': keychain['keys'][17], '18': keychain['keys'][18]})
+        if check.get('key_id') == 17 and check.get('valid'):
+            raw = bytearray(entry['packet'])
+            source = entry['source']
+            break
+    assert raw is not None
+    # Corrupt the keyed digest and repair the ordinary (unkeyed) checksum.
+    raw[44] ^= 0x01
+    raw[2:4] = b'\0\0'
+    struct.pack_into('!H', raw, 2, wire.checksum(bytes(raw)))
+    verified = derive.verify(bytes(raw), source, keychain['password'],
+                              {'17': keychain['keys'][17]})
+    assert verified['checksum_ok']
+    assert not verified['valid']
 
 
-def test_assess_rejects_wrong_secret_if_adjacency_persists():
-    records, windows, configs = synthetic_evidence(keep_wrong_peer=True)
-    report = {'objectives': {}}
-    driver.assess(report, records, windows, fixture(), configs=configs, failures=None)
-    assert report['objectives']['KC-03']['status'] == 'FAIL'
+def test_missing_route_ack_fails_without_masking_other_control():
+    report, records, windows, configs, digest = assessed()
+    matching = windows['matching']
+    # Remove the received RTP ACKs from the matching window, not UPDATEs.
+    records = [r for r in records if not (matching['start'] <= r['timestamp'] <= matching['end']
+               and r.get('ack', 0))]
+    failed = {'objectives': {}}
+    driver.assess(failed, records, windows, fixture(), configs=configs,
+                  digests=digest)
+    assert failed['objectives']['KC-01']['status'] == 'PASS'
+    assert failed['objectives']['KC-02']['status'] == 'FAIL'
 
 
-def test_assess_blocks_unreached_lifetime_phases():
-    records, windows, configs = synthetic_evidence()
-    for phase in ('expired-accept', 'accept-recovery', 'overlap', 'roll-csr1',
-                  'roll-csr2', 'roll-route'):
-        windows.pop(phase)
-    report = {'objectives': {}}
-    driver.assess(report, records, windows, fixture(), configs=configs, failures=None)
-    assert report['objectives']['KC-05']['status'] == 'BLOCKED'
-    assert report['objectives']['KC-06']['status'] == 'BLOCKED'
+def test_missing_rib_fails_even_with_valid_packets():
+    from copy import deepcopy
+    report, records, windows, configs, digest = assessed()
+    windows = deepcopy(windows)
+    windows['matching']['observed_routes']['csr2'] = False
+    failed = {'objectives': {}}
+    driver.assess(failed, records, windows, fixture(), configs=configs,
+                  digests=digest)
+    assert failed['objectives']['KC-02']['status'] == 'FAIL'
 
 
-def test_receive_rejection_is_checked_on_the_receiving_router():
-    records, windows, configs = synthetic_evidence()
-    # CSR2 can still receive key 17 while it sends key 18. CSR1 must reject 18.
-    windows['id-mismatch']['observed_peers']['csr2'] = True
-    windows['id-mismatch']['observed_routes']['csr2'] = True
-    # Expiring CSR2's accept lifetime does not prevent CSR1 from receiving
-    # CSR2's otherwise-valid transmitted key 17.
-    windows['expired-accept']['observed_peers']['csr1'] = True
-    windows['expired-accept']['observed_routes']['csr1'] = True
-    report = {'objectives': {}}
-    driver.assess(report, records, windows, fixture(), configs=configs, failures=None)
-    assert report['objectives']['KC-04']['status'] == 'PASS'
-    assert report['objectives']['KC-05']['status'] == 'PASS'
+def test_missing_keychain_configuration_cannot_pass():
+    report, records, windows, configs, digest = assessed()
+    configs = dict(configs)
+    configs[('matching', 'csr2')] = 'authentication mode hmac-sha-256 0 LabSHA256Secret'
+    failed = {'objectives': {}}
+    driver.assess(failed, records, windows, fixture(), configs=configs,
+                  digests=digest)
+    assert failed['objectives']['KC-02']['status'] == 'FAIL'
 
 
-def test_unretained_accept_lifetime_cannot_pass_receive_test():
-    records, windows, configs = synthetic_evidence()
-    configs[('expired-accept', 'csr2')] = configs[('expired-accept', 'csr2')].replace(
-        'accept-lifetime 00:00:00 Jan 1 2000 00:00:00 Jan 2 2000',
-        'accept-lifetime 00:00:00 Jan 1 2020 infinite')
-    report = {'objectives': {}}
-    driver.assess(report, records, windows, fixture(), configs=configs, failures=None)
-    assert report['objectives']['KC-05']['status'] == 'FAIL'
+def test_missing_capture_or_phase_cannot_pass():
+    report, records, windows, configs, digest = assessed()
+    without_phase = {'objectives': {}}
+    driver.assess(without_phase, records, {'direct': windows['direct']}, fixture(),
+                  configs=configs, digests={'direct': digest['direct']})
+    assert without_phase['objectives']['KC-01']['status'] == 'PASS'
+    assert without_phase['objectives']['KC-02']['status'] == 'FAIL'
+    without_digest = {'objectives': {}}
+    driver.assess(without_digest, records, windows, fixture(),
+                  configs=configs, digests={})
+    assert all(v['status'] == 'FAIL' for v in without_digest['objectives'].values())
 
 
-def test_unretained_send_lifetime_cannot_pass_rollover():
-    records, windows, configs = synthetic_evidence()
-    configs[('roll-csr1', 'csr1')] = configs[('roll-csr1', 'csr1')].replace(
-        'send-lifetime 00:00:00 Jan 1 2000 00:00:00 Jan 2 2000',
-        'send-lifetime 00:00:00 Jan 1 2020 infinite')
-    report = {'objectives': {}}
-    driver.assess(report, records, windows, fixture(), configs=configs, failures=None)
-    assert report['objectives']['KC-06']['status'] == 'FAIL'
-
-
+def test_control_is_bounded_to_two_phases(tmp_path, monkeypatch):
+    actions = []
+    class FakeLab:
+        def direct(self, node):
+            actions.append(('direct', node))
+        def attach(self, node):
+            actions.append(('attach', node))
+        def add_route(self, node, number):
+            actions.append(('route', node, number))
+        def state(self, field):
+            actions.append(('state', field))
+            return {'peers': {'csr1': True, 'csr2': True},
+                    'routes': {'csr1': True, 'csr2': True}}
+        def wait(self, reader, predicate, **kwargs):
+            value = reader()
+            assert predicate(value)
+            return value
+        def snapshot(self, name):
+            (tmp_path / f'{name}-snapshot.log').write_text('captured')
+        def save(self, name, text):
+            (tmp_path / name).write_text(str(text))
+    monkeypatch.setattr(driver.time, 'sleep', lambda *_: None)
+    exp = driver.Experiment(FakeLab(), {'objectives': {}}, fixture())
+    exp.execute()
+    assert tuple(exp.windows) == ('direct', 'matching')
+    assert actions.count(('state', 'router_id')) == 1
+    assert actions.count(('state', 'advertised')) == 1
+    assert actions.count(('route', 'csr1', 100)) == 1
+    assert actions.count(('route', 'csr2', 100)) == 1
 
 
 def test_ios_cli_session_reused_across_poll_config_and_snapshot(tmp_path, monkeypatch):
@@ -357,7 +363,7 @@ def test_ios_cli_session_reused_across_poll_config_and_snapshot(tmp_path, monkey
     lab.snapshot('second-snapshot')
     assert len(opened) == 2, 'one IOS SSH connection per router, not per command'
     assert sum(s.host == '192.0.2.1' for s in opened) == 1
-    assert all(len(s.commands) >= 16 for s in opened)
+    assert all(len(s.commands) >= 10 for s in opened)
     assert (tmp_path / 'shared-session-csr1-config.log').is_file()
     lab.close()
     assert all(s.closed for s in opened)
@@ -430,22 +436,21 @@ def test_phase_records_snapshot_cost(tmp_path, monkeypatch):
         def snapshot(self, name):
             (tmp_path / f'{name}-snapshot').write_text('captured')
 
-        def peer_state(self):
-            return {'csr1': True, 'csr2': True}
+        def state(self, route_field):
+            return {'peers': {'csr1': True, 'csr2': True},
+                    'routes': {'csr1': True, 'csr2': True}}
 
-        def route_state(self):
-            return {'csr1': True, 'csr2': True}
-
-        def expect_peers(self, present):
-            return None
-
-        def expect_routes(self, present):
-            return None
+        def wait(self, reader, predicate, **kwargs):
+            out = reader()
+            assert predicate(out)
+            return out
 
     exp = driver.Experiment(FakeLab(), {'objectives': {}}, fixture())
-    assert exp.phase('control', lambda: None, (True, True))
+    assert exp.phase('control', lambda: None, route_field='router_id')
     item = json.loads((tmp_path / 'phase-windows.json').read_text())['control']
     assert item['snapshot_seconds'] >= 0
     assert item['end'] >= item['settled'] >= item['start']
+
+
 if __name__ == '__main__':
     raise SystemExit(pytest.main([__file__, '-q']))

@@ -11,7 +11,7 @@ keys:
   17: LabSHA256Key17
   18: LabSHA256Key18
   19: LabSHA256Key19
-probe_seconds: 12
+probe_seconds: 8
 nodes:
   csr1:
     address: 10.44.53.1
@@ -30,7 +30,3 @@ nodes:
 objectives:
 - KC-01
 - KC-02
-- KC-03
-- KC-04
-- KC-05
-- KC-06

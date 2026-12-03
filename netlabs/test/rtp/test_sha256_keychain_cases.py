@@ -251,7 +251,8 @@ def fake_trial(tmp_path, case, *, healthy=True, wrong_stays_up=False):
     path, spec, _ = scenario(case)
     states = {}
     for index, phase in enumerate(('control', 'negative', 'recovery', 'roll1', 'roll2', 'route')):
-        states[phase] = {'start': index * 100 + 10, 'end': index * 100 + 30,
+        states[phase] = {'start': index * 100 + 10,
+            'settled': index * 100 + 18, 'end': index * 100 + 30,
             'state': {'peers': {n: True for n in c2c.NODES},
                       'routes': {n: True for n in c2c.NODES}}}
     for n in c2c.NODES:
@@ -331,3 +332,59 @@ def test_complete_qualified_case_can_pass(case, tmp_path, monkeypatch):
         {'route_updates': 1, 'acknowledged': 1})
     verdict, _ = c2c.assess(trial, spec, [])
     assert verdict['status'] == 'PASS', verdict
+
+
+def test_key_selection_windows_exclude_prechange_packets(tmp_path, monkeypatch):
+    spec, trial = fake_trial(tmp_path, 'KC-04')
+    profiles = profiles_for('KC-04', spec)
+    observed = {}
+    for phase, data in trial.windows.items():
+        data['settled'] = data['start'] + 8
+
+    def capture_window(_records, _sources, start, end):
+        phase = next(phase for phase, data in trial.windows.items()
+                     if data['end'] == end)
+        observed[phase] = start
+        return profiles[phase]
+
+    monkeypatch.setattr(c2c.keywire, 'window', capture_window)
+    monkeypatch.setattr(c2c.keywire, 'route_acks', lambda *a, **kw:
+                        {'route_updates': 1, 'acknowledged': 1})
+    verdict, _ = c2c.assess(trial, spec, [])
+    assert verdict['status'] == 'PASS'
+    for phase in ('negative', 'recovery', 'roll1', 'roll2'):
+        assert observed[phase] == trial.windows[phase]['settled']
+    for phase in ('control', 'route'):
+        assert observed[phase] == trial.windows[phase]['start']
+
+
+def test_stale_prechange_key_id_cannot_prove_receive_rejection(tmp_path, monkeypatch):
+    spec, trial = fake_trial(tmp_path, 'KC-04')
+    for data in trial.windows.values():
+        data['settled'] = data['start'] + 8
+    profiles = profiles_for('KC-04', spec)
+
+    def capture_window(_records, _sources, start, end):
+        phase = next(phase for phase, data in trial.windows.items()
+                     if data['end'] == end)
+        result = profiles[phase]
+        if phase == 'negative' and start == trial.windows[phase]['settled']:
+            # Cisco sent key 18 only before its configuration finished.
+            result = {sender: dict(data) for sender, data in result.items()}
+            result[spec['nodes']['csr2']['address']]['key_ids'] = {'17': 4}
+        return result
+
+    monkeypatch.setattr(c2c.keywire, 'window', capture_window)
+    monkeypatch.setattr(c2c.keywire, 'route_acks', lambda *a, **kw:
+                        {'route_updates': 1, 'acknowledged': 1})
+    verdict, _ = c2c.assess(trial, spec, [])
+    assert verdict['status'] == 'FAIL'
+
+
+def test_missing_postchange_boundary_blocks_key_selection(tmp_path):
+    spec, trial = fake_trial(tmp_path, 'KC-04')
+    trial.windows['negative'].pop('settled')
+    verdict, profiles = c2c.assess(trial, spec, [])
+    assert verdict['status'] == 'BLOCKED'
+    assert 'boundary' in verdict['reason']
+    assert profiles == {}

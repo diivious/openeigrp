@@ -23,9 +23,10 @@ import capture
 from interop import (Cisco, CapturePrerequisiteError, command,
                      require_packet_access, result, write_report)
 import keychain_wire
+import cisco_sha256_keychain_derive as derive
 
 NODES = ('csr1', 'csr2')
-CASES = ('KC-01', 'KC-02', 'KC-03', 'KC-04', 'KC-05', 'KC-06')
+CASES = ('KC-01', 'KC-02')
 ROUTER = 'SHAKEYTEST'
 INTF = 'GigabitEthernet2'
 
@@ -259,15 +260,14 @@ class Lab:
         text = self.cli(node, 'show ip route ' + prefix.split('/')[0])
         return bool(re.search(r'Known via\s+"?eigrp 4473', text, re.I))
 
-    def route_state(self):
+    def route_state(self, field='advertised'):
         return {node: self.route_present(node,
-                self.spec['nodes']['csr2' if node == 'csr1' else 'csr1']['advertised'])
+                self.spec['nodes']['csr2' if node == 'csr1' else 'csr1'][field])
                 for node in NODES}
 
-    def expect_routes(self, present, seconds=95):
-        return self.wait(self.route_state,
-                         lambda states: all(value == present for value in states.values()),
-                         seconds)
+    def state(self, field):
+        # Observe both checks once per poll, not twice after convergence.
+        return {'peers': self.peer_state(), 'routes': self.route_state(field)}
 
     def add_route(self, node, number):
         key = {100: 'advertised', 150: 'matching_advertised',
@@ -281,25 +281,19 @@ class Lab:
                      'exit'] + self.af() + [f'network {address} 0.0.0.0'])
 
     def snapshot(self, name):
+        # Preserve proof without 16 slow IOS show calls after every phase.
+        queries = (('config', 'show running-config'),
+                   ('keychain', 'show key chain'),
+                   ('neighbors', 'show ip eigrp neighbors'),
+                   ('rib', 'show ip route eigrp'),
+                   ('traffic', 'show ip eigrp traffic'))
         for node in NODES:
-            queries = (
-                ('config', 'show running-config'),
-                ('clock', 'show clock'), ('keychain', 'show key chain'),
-                ('neighbors', 'show ip eigrp neighbors'),
-                ('topology', 'show ip eigrp topology'),
-                ('rib', 'show ip route eigrp'), ('logging', 'show logging'),
-                ('traffic', 'show ip eigrp traffic'))
             for tag, cmd in queries:
                 try:
-                    value = self.cli(node, cmd)
+                    self.save(f'{name}-{node}-{tag}.log', self.cli(node, cmd) + '\n')
                 except Exception as exc:
-                    value = 'CLI unavailable: ' + str(exc)
-                    if isinstance(exc, (OSError, TimeoutError)) or str(exc).startswith(
-                            ('Cisco SSH terminated:', 'Cisco CLI prompt timed out:')):
-                        self.save(f'{name}-{node}-snapshot-error.log', value + '\n')
-                        self.save(f'{name}-{node}-{tag}.log', value + '\n')
-                        break
-                self.save(f'{name}-{node}-{tag}.log', value + '\n')
+                    self.save(f'{name}-{node}-snapshot-error.log', str(exc) + '\n')
+                    break
 
     def collect_logs(self):
         for node, container in self.containers.items():
@@ -316,298 +310,127 @@ class Experiment:
         self.windows = {}
         self.failure = None
 
-    def phase(self, name, action, expected=None, *, dwell=None):
-        """Mark windows around state changes; never combine different key states."""
+    def phase(self, name, action, *, route_field):
         item = {'start': time.time()}
         self.windows[name] = item
         try:
             action()
             item['settled'] = time.time()
-            time.sleep(self.spec['probe_seconds'] if dwell is None else dwell)
-            if expected is not None:
-                peers, routes = expected
-                self.lab.expect_peers(peers)
-                self.lab.expect_routes(routes)
-            item['observed_peers'] = self.lab.peer_state()
-            item['observed_routes'] = self.lab.route_state()
+            time.sleep(self.spec['probe_seconds'])
+            state = self.lab.wait(lambda: self.lab.state(route_field),
+                lambda state: all(state['peers'].values()) and
+                              all(state['routes'].values()), seconds=80)
+            item['observed_peers'] = state['peers']
+            item['observed_routes'] = state['routes']
         except Exception as exc:
             item['error'] = str(exc)
             self.failure = str(exc)
         finally:
             item['end'] = time.time()
-            snapshot_start = time.monotonic()
+            started = time.monotonic()
             try:
                 self.lab.snapshot(name)
             except Exception as exc:
                 item['snapshot_error'] = str(exc)
-            item['snapshot_seconds'] = round(time.monotonic() - snapshot_start, 3)
+            item['snapshot_seconds'] = round(time.monotonic() - started, 3)
             self.lab.save('phase-windows.json', json.dumps(self.windows, indent=2) + '\n')
         return 'error' not in item
 
     def execute(self):
-        lab, spec = self.lab, self.spec
+        lab = self.lab
         if not self.phase('direct', lambda: [lab.direct(node) for node in NODES],
-                          (True, False)):
+                          route_field='router_id'):
             return
-        # Trigger distinct route UPDATEs after adjacencies are authenticated.
-        if not self.phase('direct-routes', lambda: [lab.add_route(node, 100)
-                                      for node in NODES], (True, True)):
-            return
-        if not self.phase('matching', lambda: [lab.attach(node) for node in NODES],
-                          (True, True)):
-            return
-        def update_matching():
+        # New routes must be learned and ACKed under key ID 17, not just under
+        # the direct-password profile used during neighbor initialization.
+        def keychain_routes():
             for node in NODES:
-                lab.add_route(node, 150)
-            lab.wait(lambda: {node: lab.route_present(node, spec['nodes'][
-                'csr2' if node == 'csr1' else 'csr1']['matching_advertised'])
-                for node in NODES}, lambda states: all(states.values()), 120)
-        if not self.phase('matching-route', update_matching, (True, True)):
-            return
-        # Test whether a different direct password affects a keychain-active
-        # session. Record actual neighbor behavior; do not presume precedence.
-        if not self.phase('direct-mismatch', lambda: lab.ensure('direct-mismatch-csr2',
-            'csr2', lab.iface() + [
-                'authentication mode hmac-sha-256 0 LabSHA256WrongDirect']),
-            dwell=25):
-            return
-        if not self.phase('direct-restore', lambda: lab.ensure('direct-restore-csr2',
-            'csr2', lab.iface() + [
-                f'authentication mode hmac-sha-256 0 {spec["password"]}']),
-            (True, True)):
-            return
-        if not self.phase('wrong-secret', lambda: lab.key('csr2', 17,
-                          'LabSHA256Wrong17', label='wrong-secret17'), (False, False)):
-            return
-        if not self.phase('secret-recovery', lambda: lab.key('csr2', 17,
-                          spec['keys'][17], label='restore-secret17'), (True, True)):
-            return
-        if not self.phase('id-mismatch', lambda: (
-            lab.key('csr2', 18, spec['keys'][18], label='add-key18-csr2'),
-            lab.ensure('expire-send17-csr2', 'csr2',
-                [f'key chain {spec["keychain"]}', 'key 17',
-                 'send-lifetime 00:00:00 Jan 1 2000 00:00:00 Jan 2 2000'])),
-                None, dwell=25):
-            return
-        if not self.phase('id-recovery', lambda: (
-            lab.ensure('remove-key18-csr2', 'csr2',
-                [f'key chain {spec["keychain"]}', 'no key 18']),
-            lab.ensure('restore-key17-csr2', 'csr2',
-                [f'key chain {spec["keychain"]}', 'key 17',
-                 'send-lifetime 00:00:00 Jan 1 2020 infinite',
-                 'accept-lifetime 00:00:00 Jan 1 2020 infinite'])),
-                (True, True)):
-            return
-        if not self.phase('expired-accept', lambda: lab.ensure('expire-accept17-csr2',
-            'csr2', [f'key chain {spec["keychain"]}', 'key 17',
-                     'accept-lifetime 00:00:00 Jan 1 2000 00:00:00 Jan 2 2000']),
-                None, dwell=25):
-            return
-        if not self.phase('accept-recovery', lambda: lab.ensure('restore-accept17-csr2',
-            'csr2', [f'key chain {spec["keychain"]}', 'key 17',
-                     'accept-lifetime 00:00:00 Jan 1 2020 infinite']),
-                (True, True)):
-            return
-        # Both keys accepted during rollover. Send lifetime alone selects output.
-        def both_keys():
+                lab.attach(node)
             for node in NODES:
-                lab.ensure(f'{node}-lifetime17', node,
-                    [f'key chain {spec["keychain"]}', 'key 17',
-                     'send-lifetime 00:00:00 Jan 1 2020 infinite',
-                     'accept-lifetime 00:00:00 Jan 1 2020 infinite'])
-                lab.key(node, 18, spec['keys'][18],
-                    accept='00:00:00 Jan 1 2020 infinite',
-                    send='00:00:00 Jan 1 2020 infinite')
-        if not self.phase('overlap', both_keys, (True, True)):
-            return
-        if not self.phase('roll-csr1', lambda: lab.ensure('expire-send17-csr1',
-            'csr1', [f'key chain {spec["keychain"]}', 'key 17',
-                     'send-lifetime 00:00:00 Jan 1 2000 00:00:00 Jan 2 2000']),
-            (True, True)):
-            return
-        if not self.phase('roll-csr2', lambda: lab.ensure('expire-send17-csr2-roll',
-            'csr2', [f'key chain {spec["keychain"]}', 'key 17',
-                     'send-lifetime 00:00:00 Jan 1 2000 00:00:00 Jan 2 2000']),
-            (True, True)):
-            return
-        # New route UPDATE proves post-rollover RTP, not just stale adjacency.
-        def update_after_roll():
-            for node in NODES:
-                lab.add_route(node, 200)
-            lab.wait(lambda: {node: lab.route_present(node, spec['nodes'][
-                'csr2' if node == 'csr1' else 'csr1']['roll_advertised'])
-                for node in NODES}, lambda states: all(states.values()), 120)
-        self.phase('roll-route', update_after_roll, (True, True))
+                lab.add_route(node, 100)
+        self.phase('matching', keychain_routes, route_field='advertised')
 
 
-def assess(report, records, windows, spec, *, configs, failures):
-    """Evaluate protocol behavior separately from digest-hypothesis matches."""
-    addresses = {spec['nodes'][node]['address'] for node in NODES}
-    profiles = {name: keychain_wire.window(records, addresses, t['start'], t['end'])
-                for name, t in windows.items()}
+def digest_evidence(path, windows, spec):
+    """Verify every captured SHA256 packet in the test windows independently."""
+    sources = {spec['nodes'][node]['address'] for node in NODES}
+    checks = {phase: {src: {'valid': 0, 'bad': 0, 'keys': {}}
+                      for src in sources} for phase in windows}
+    for item in derive.pcap_packets(path):
+        src = item['source']
+        if src not in sources:
+            continue
+        for phase, window in windows.items():
+            if not window['start'] <= item['timestamp'] <= window['end']:
+                continue
+            value = derive.verify(item['packet'], src, spec['password'],
+                {str(k): v for k, v in spec['keys'].items()})
+            if not value['authenticated']:
+                continue
+            stat = checks[phase][src]
+            key = str(value['key_id'])
+            stat['keys'][key] = stat['keys'].get(key, 0) + 1
+            stat['valid' if value['valid'] else 'bad'] += 1
+    return checks
+
+
+def assess(report, records, windows, spec, *, configs, digests):
+    """KC-01/02 remain strict; independent KC-03..06 trials are separate."""
+    addresses = {spec['nodes'][n]['address'] for n in NODES}
+    profiles = {phase: keychain_wire.window(records, addresses,
+                span['start'], span['end']) for phase, span in windows.items()}
     report['windows'] = windows
     report['wire'] = profiles
-    objectives = report['objectives']
+    report['digest_evidence'] = digests
 
-    def observed(phase, ids=None):
-        if phase not in windows or 'error' in windows[phase]:
+    def stable(name):
+        state = windows.get(name, {})
+        return 'error' not in state and bool(state.get('observed_peers')) and \
+            all(state['observed_peers'].values()) and \
+            bool(state.get('observed_routes')) and \
+            all(state['observed_routes'].values())
+
+    def verified(phase, key):
+        if phase not in windows or phase not in digests:
             return False
         for src in addresses:
-            stats = profiles[phase][src]
-            if stats['authenticated_sha256'] < 2 or stats['bad_checksums']:
-                return False
-            if ids is not None and not any(str(value) in stats['key_ids'] for value in ids):
+            stat = digests[phase].get(src, {})
+            wire = profiles[phase][src]
+            if (stat.get('bad') or stat.get('valid', 0) < 2 or
+                stat.get('keys', {}).get(str(key), 0) < 2 or
+                wire['bad_checksums']):
                 return False
         return True
 
-    def stable(*phases, present=True):
-        return all(phase in windows and 'error' not in windows[phase] and
-                   all(value == present for value in windows[phase]['observed_peers'].values()) and
-                   all(value == present for value in windows[phase]['observed_routes'].values())
-                   for phase in phases)
+    def acks(phase, key):
+        span = windows.get(phase, {})
+        complete = True
+        for node in NODES:
+            src = spec['nodes'][node]['address']
+            peer = spec['nodes']['csr2' if node == 'csr1' else 'csr1']['address']
+            value = keychain_wire.route_acks(records, src, peer,
+                span.get('start', float('inf')),
+                span.get('end', float('-inf')), expected_key=key)
+            report.setdefault('route_acks', {}).setdefault(phase, {})[node] = value
+            complete = complete and value['route_updates'] > 0 and value['acknowledged'] > 0
+        return complete
 
-    def claim(case, ok, message, **details):
-        objectives[case] = result('PASS' if ok else 'FAIL', finding=message, **details)
-
-    candidates = {'direct': spec['password'], 'wrong-direct': 'LabSHA256WrongDirect',
-                  'key17': spec['keys'][17], 'key18': spec['keys'][18],
-                  'key19': spec['keys'][19], 'wrong17': 'LabSHA256Wrong17'}
-    # Baseline: independently verify the established direct-password profile.
-    def direct_matches():
-        return all(any(m['secret'] == 'direct' and
-                       m['key'] == 'newline-secret-source' and
-                       m['input'] == 'zero-checksum/full'
-                       for m in profiles['direct'][src]['digest_matches'])
-                   for src in addresses)
-
-    kc01 = observed('direct', {0}) and observed('direct-routes', {0}) and \
-        stable('direct-routes') and direct_matches()
-    for node in NODES:
-        src = spec['nodes'][node]['address']
-        peer = spec['nodes']['csr2' if node == 'csr1' else 'csr1']['address']
-        window = windows.get('direct-routes', {})
-        acks = keychain_wire.route_acks(records, src, peer,
-            window.get('start', float('inf')),
-            window.get('end', float('-inf')), expected_key=0)
-        report.setdefault('direct_route_acks', {})[node] = acks
-        kc01 = kc01 and acks['route_updates'] > 0 and acks['acknowledged'] > 0
-    claim('KC-01', kc01, 'DIRECT_SHA256_CONTROL',
-          note='Direct HMAC match and adjacency/route control required')
-    if not kc01:
-        for case in CASES[1:]:
-            objectives[case] = result('BLOCKED', reason='Cisco direct-password control not proven')
-        return
-
-    def phase_config(phase, node, text):
-        return text in configs.get((phase, node), '')
-
-    def key_config(phase, node, keyid, text):
-        config = configs.get((phase, node), '')
-        chain = re.search(r'(?ms)^key chain ' + re.escape(spec['keychain']) +
-                          r'\s*\n(.*?)(?=^!|^key chain |\Z)', config)
-        if chain is None:
-            return False
-        key = re.search(r'(?ms)^ key ' + str(keyid) +
-                        r'\s*\n(.*?)(?=^ key \d+|\Z)', chain.group(1))
-        return key is not None and text in key.group(1)
-
-    matching = observed('matching', {17}) and observed('matching-route', {17}) and \
-        stable('matching', 'matching-route') and all(
-        phase_config('matching', node, f'authentication key-chain {spec["keychain"]}')
+    direct = stable('direct') and verified('direct', 0) and all(
+        'authentication mode hmac-sha-256 ' in configs.get(('direct', node), '') and
+        f'authentication key-chain {spec["keychain"]}' not in
+        configs.get(('direct', node), '')
         for node in NODES)
-    for node in NODES:
-        src = spec['nodes'][node]['address']
-        peer = spec['nodes']['csr2' if node == 'csr1' else 'csr1']['address']
-        window = windows.get('matching-route', {})
-        acks = keychain_wire.route_acks(records, src, peer,
-            window.get('start', float('inf')),
-            window.get('end', float('-inf')), expected_key=17)
-        report.setdefault('keychain_route_acks', {})[node] = acks
-        matching = matching and acks['route_updates'] > 0 and acks['acknowledged'] > 0
-    claim('KC-02', matching, 'TWO_CISCO_KEYCHAIN_ADJACENCY',
-          note='Requires matching key ID 17, Cisco adjacency and installed routes')
-    if 'direct-mismatch' in windows and 'direct-restore' in windows:
-        mismatch_state = windows['direct-mismatch']
-        report['direct_password_precedence'] = {
-            'status': 'OBSERVED' if 'error' not in mismatch_state and
-                stable('direct-restore') and observed('direct-mismatch', {17})
-                else 'INCONCLUSIVE',
-            'mismatched_direct_password_neighbor_state':
-                mismatch_state.get('observed_peers'),
-            'mismatched_direct_password_routes':
-                mismatch_state.get('observed_routes'),
-            'restored': stable('direct-restore'),
-            'note': 'Observed session state is not independent key-derivation proof',
-        }
-    if not matching:
-        for case in CASES[2:]:
-            objectives[case] = result('BLOCKED', reason='matching Cisco keychain adjacency not proven')
-        return
+    direct = direct and acks('direct', 0)
+    report['objectives']['KC-01'] = result('PASS' if direct else 'FAIL',
+        finding='DIRECT_SHA256_RTP_AND_RIB')
 
-    for case, required in (('KC-03', ('wrong-secret', 'secret-recovery')),
-                            ('KC-04', ('id-mismatch', 'id-recovery')),
-                            ('KC-05', ('expired-accept', 'accept-recovery')),
-                            ('KC-06', ('overlap', 'roll-csr1', 'roll-csr2', 'roll-route'))):
-        if not all(phase in windows for phase in required):
-            objectives[case] = result('BLOCKED', reason='phase not reached: ' +
-                ', '.join(phase for phase in required if phase not in windows))
-
-    negative = observed('wrong-secret') and stable('wrong-secret', present=False) and \
-        key_config('wrong-secret', 'csr2', 17, 'key-string LabSHA256Wrong17')
-    recovered = observed('secret-recovery', {17}) and stable('secret-recovery')
-    if 'KC-03' not in objectives:
-        claim('KC-03', negative and recovered, 'SECRET_REJECTION_AND_RECOVERY',
-              negative=negative, recovered=recovered)
-    mismatch_state = windows.get('id-mismatch', {})
-    mismatch = observed('id-mismatch') and \
-        not mismatch_state.get('observed_peers', {}).get('csr1', True) and \
-        not mismatch_state.get('observed_routes', {}).get('csr1', True) and \
-        keychain_wire.has_id(profiles['id-mismatch'], spec['nodes']['csr1']['address'], 17) and \
-        keychain_wire.has_id(profiles['id-mismatch'], spec['nodes']['csr2']['address'], 18) and \
-        key_config('id-mismatch', 'csr2', 17,
-                   'send-lifetime 00:00:00 Jan 1 2000 00:00:00 Jan 2 2000')
-    id_recovered = observed('id-recovery', {17}) and stable('id-recovery')
-    if 'KC-04' not in objectives:
-        claim('KC-04', mismatch and id_recovered, 'KEY_ID_REJECTION_AND_RECOVERY',
-              negative=mismatch, recovered=id_recovered)
-    expired_state = windows.get('expired-accept', {})
-    expired = observed('expired-accept', {17}) and \
-        key_config('expired-accept', 'csr2', 17,
-                   'accept-lifetime 00:00:00 Jan 1 2000 00:00:00 Jan 2 2000') and \
-        not expired_state.get('observed_peers', {}).get('csr2', True) and \
-        not expired_state.get('observed_routes', {}).get('csr2', True) and \
-        all(phase_config('expired-accept', node,
-                f'authentication key-chain {spec["keychain"]}') for node in NODES)
-    accept_recovered = observed('accept-recovery', {17}) and stable('accept-recovery')
-    if 'KC-05' not in objectives:
-        claim('KC-05', expired and accept_recovered, 'ACCEPT_LIFETIME_AND_RECOVERY',
-              expired_rejects=expired, recovered=accept_recovered)
-    rolled = observed('overlap', {17}) and observed('roll-csr1') and \
-        key_config('roll-csr1', 'csr1', 17,
-                   'send-lifetime 00:00:00 Jan 1 2000 00:00:00 Jan 2 2000') and \
-        key_config('roll-csr2', 'csr2', 17,
-                   'send-lifetime 00:00:00 Jan 1 2000 00:00:00 Jan 2 2000') and \
-        key_config('overlap', 'csr1', 18, 'accept-lifetime') and \
-        key_config('overlap', 'csr2', 18, 'accept-lifetime') and \
-        observed('roll-csr2') and observed('roll-route', {18}) and \
-        keychain_wire.has_id(profiles['roll-csr1'], spec['nodes']['csr1']['address'], 18) and \
-        keychain_wire.has_id(profiles['roll-csr2'], spec['nodes']['csr2']['address'], 18) and \
-        stable('overlap', 'roll-csr1', 'roll-csr2', 'roll-route')
-    for node in NODES:
-        src = spec['nodes'][node]['address']
-        other = spec['nodes']['csr2' if node == 'csr1' else 'csr1']['address']
-        acks = keychain_wire.route_acks(records, src, other,
-                    windows.get('roll-route', {}).get('start', float('inf')),
-                    windows.get('roll-route', {}).get('end', float('-inf')),
-                    expected_key=18)
-        report.setdefault('post_roll_route_acks', {})[node] = acks
-        rolled = rolled and acks['route_updates'] > 0 and acks['acknowledged'] > 0
-    if 'KC-06' not in objectives:
-        claim('KC-06', rolled, 'CONFIG_DRIVEN_KEY_ROLLOVER_AND_RTP',
-              note='This is configuration-driven rollover, not scheduled time-triggered rollover')
-    report['digest_candidates'] = candidates
-    report['note'] = ('Digest hypothesis nonmatches do not disprove Cisco SHA256. '
-                      'Rollover uses explicit lifetime changes, not clock-based expiration.')
+    matching = stable('matching') and verified('matching', 17) and all(
+        'authentication mode hmac-sha-256 ' in configs.get(('matching', node), '') and
+        f'authentication key-chain {spec["keychain"]}' in
+        configs.get(('matching', node), '') for node in NODES)
+    matching = matching and acks('matching', 17)
+    report['objectives']['KC-02'] = result('PASS' if matching else 'FAIL',
+        finding='KEYCHAIN_SHA256_RTP_AND_RIB')
 
 
 def execute(lab, report, spec):
@@ -616,6 +439,7 @@ def execute(lab, report, spec):
     markers = {n: lab.artifacts / f'{n}-sha256-keychain.capture.json' for n in NODES}
     started = []
     records = []
+    digests = {}
     try:
         lab.deploy()
         for node in NODES:
@@ -650,6 +474,7 @@ def execute(lab, report, spec):
                 lab.save(f'{node}-sha256-packets.json', json.dumps(data, indent=2) + '\n')
                 if node == 'csr1':
                     records = data
+                    digests = digest_evidence(pcaps[node], experiments.windows, spec)
             except Exception as exc:
                 report.setdefault('analysis_errors', {})[node] = str(exc)
         try:
@@ -668,7 +493,7 @@ def execute(lab, report, spec):
     if records:
         try:
             assess(report, records, experiments.windows, spec,
-                   configs=configs, failures=experiments.failure)
+                   configs=configs, digests=digests)
         except Exception as exc:
             report['analysis_error'] = str(exc)
     else:

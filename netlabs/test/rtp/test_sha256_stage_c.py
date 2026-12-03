@@ -40,7 +40,7 @@ OE6 = 'fe80::1'
 
 
 def eigrp_packet(source, password, *, auth_type=3, key_id=0, seq=0,
-                 opcode=5, post=b'', expanded=False, uppercase=False):
+                 opcode=5, post=b'', expanded=False, uppercase=False, chain_secret=None):
     header = struct.pack('!BBHIIIHH', 2, opcode, 0, 0, seq, 0, 0, 4473)
     if auth_type == 3:
         auth = struct.pack('!HHHHII', 2, 56, 3, 32, key_id, 0) + bytes(8) + bytes(32)
@@ -53,7 +53,7 @@ def eigrp_packet(source, password, *, auth_type=3, key_id=0, seq=0,
         ip = ipaddress.ip_address(source)
         source_text = (ip.exploded if expanded else str(ip))
         source_text = (source_text.upper() if uppercase else source_text).encode('ascii')
-        key = b'\n' + password.encode() + source_text
+        key = (chain_secret.encode() if chain_secret else b'') + b'\n' + password.encode() + source_text
         packet[44:76] = hmac.new(key, packet, hashlib.sha256).digest()
     packet[2:4] = struct.pack('!H', sha.checksum(packet))
     return bytes(packet)
@@ -91,20 +91,50 @@ def pcap_write(path, records):
 def sample():
     windows = {}
     records = []
-    phases = ('baseline', 'sha05', 'sha06', 'sha07-before',
-              'sha07-after', 'sha08', 'sha09')
-    for i, phase in enumerate(phases):
+    for i, phase in enumerate(('baseline', 'sha05', 'sha06', 'sha09')):
         start = 100 + i * 40
         windows[phase] = {'begin': start, 'settled': start + 1, 'end': start + 30}
         for step in (5, 10, 15):
             source = CISCO6 if phase == 'sha09' else CISCO
             dest = 'ff02::a' if phase == 'sha09' else '224.0.0.10'
-            password = SPEC['password'] if phase in ('baseline', 'sha05', 'sha09') \
-                else SPEC['keys'][17]
-            records.append((start + step, source, dest,
-                            eigrp_packet(source, password, key_id=0 if phase in
-                                         ('baseline', 'sha05', 'sha09') else 17)))
+            if phase == 'sha05':
+                packet = eigrp_packet(source, SPEC['password'], key_id=17,
+                                      chain_secret=SPEC['keys'][17])
+            elif phase == 'sha06':
+                packet = eigrp_packet(source, '', auth_type=0)
+            else:
+                packet = eigrp_packet(source, SPEC['password'])
+            records.append((start + step, source, dest, packet))
+    for step in (5, 10, 15):
+        records.append((220 + step, OE6, 'ff02::a',
+                        eigrp_packet(OE6, SPEC['password'])))
     return windows, records
+
+
+def write_configs(root, *, sha05_mode=True, sha05_chain=True,
+                  sha06_mode=False, sha06_chain=True):
+    for phase, mode, chain in (('sha05', sha05_mode, sha05_chain),
+                                ('sha06', sha06_mode, sha06_chain)):
+        text = ('authentication key-chain OE05SHA\n' if chain else '') + \
+               ('authentication mode hmac-sha-256 0 LabSHA256Secret\n' if mode else '')
+        (root / (phase + '-after-config-ce-config.log')).write_text(text)
+
+
+def assess_sample(root, records=None, *, routes=True, config=None):
+    windows, defaults = sample()
+    pcap_write(root / 'sha256.pcap', records if records is not None else defaults)
+    analysis = driver.analyze(root / 'sha256.pcap', windows, SPEC, CISCO6, OE6)
+    if config is None:
+        write_configs(root)
+    else:
+        write_configs(root, **config)
+    lab = driver.StageCLab(CASE / 'topology.yml', root, SPEC)
+    report = {'objectives': {}}
+    if routes:
+        report['ipv6_routes'] = {'oe': ['2001:db8:4473:ff::2/128'],
+                                 'ce': ['2001:db8:4473:ff::1/128']}
+    driver.assess(report, lab, analysis, windows)
+    return report, analysis
 
 
 class StageCTests(unittest.TestCase):
@@ -134,16 +164,21 @@ class StageCTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             name = Path(tmp) / 'sha256.pcap'
             pcap_write(name, records)
-            parsed = driver.analyze(name, windows, SPEC, CISCO6)
-        self.assertEqual(len(parsed['packets']), 21)
+            parsed = driver.analyze(name, windows, SPEC, CISCO6, OE6)
+        self.assertEqual(len(parsed['packets']), 12)
         for phase, profile in parsed['phases'].items():
             self.assertEqual(profile['packets'], 3, phase)
-            self.assertEqual(profile['packets_with_sha256'], 3, phase)
             self.assertEqual(profile['packets_with_valid_checksum'], 3, phase)
-            expected = 'direct' if phase in ('baseline', 'sha05', 'sha09') else 'key17'
-            self.assertTrue(any(m['secret'] == expected and m['count'] == 3
-                                for m in profile['hmac_matches']), phase)
-            self.assertEqual(profile['key_ids']['0' if expected == 'direct' else '17'], 3)
+            if phase == 'sha06':
+                self.assertEqual(profile['auth_tlvs'], 0)
+            elif phase == 'sha05':
+                self.assertEqual(profile['key_ids'], {'17': 3})
+                self.assertEqual(profile['verified_keychain_hmacs'], 3)
+            else:
+                self.assertEqual(profile['packets_with_sha256'], 3)
+                self.assertTrue(any(m['secret'] == 'direct' and m['count'] == 3
+                                    for m in profile['hmac_matches']), phase)
+        self.assertEqual(parsed['openeigrp_ipv6_wire']['packets_with_sha256'], 3)
 
     def test_ipv6_expanded_source_is_a_separate_candidate(self):
         packet = eigrp_packet(CISCO6, SPEC['password'], expanded=True)
@@ -192,28 +227,17 @@ class StageCTests(unittest.TestCase):
             self.assertIn('invalid input', out['sha05-keychain-attach']['error'])
 
     def test_ipv6_success_requires_routes_and_actual_hmac(self):
-        windows, records = sample()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pcap_write(root / 'sha256.pcap', records)
-            analysis = driver.analyze(root / 'sha256.pcap', windows, SPEC, CISCO6)
-            lab = driver.StageCLab(CASE / 'topology.yml', root, SPEC)
-            lab.attempts = {f'sha07-{name}': {'accepted_by_cli': True}
-                            for name in ('add-key18', 'expire-send17')}
-            lab.attempts['sha08-expire-accept18'] = {'accepted_by_cli': True}
-            for phase in ('sha05', 'sha06'):
-                (root / (phase + '-after-config-ce-config.log')).write_text(
-                    'authentication key-chain OE05SHA\n' +
-                    ('authentication mode hmac-sha-256 0 LabSHA256Secret\n'
-                     if phase == 'sha05' else ''))
-            report = {'objectives': {}, 'ipv6_routes': {'oe': ['2001:db8:4473:ff::2/128'],
-                                                       'ce': ['2001:db8:4473:ff::1/128']}}
-            driver.assess(report, lab, analysis, windows)
-            self.assertEqual(report['objectives']['SHA-05']['status'], 'PASS')
-            self.assertEqual(report['objectives']['SHA-09']['status'], 'PASS')
-            self.assertEqual(report['objectives']['SHA-07']['status'], 'BLOCKED')
-            report.pop('ipv6_routes')
-            driver.assess(report, lab, analysis, windows)
+            report, _ = assess_sample(root)
+            self.assertEqual({case: report['objectives'][case]['status']
+                              for case in driver.CASES},
+                             {'SHA-05': 'PASS', 'SHA-06': 'PASS', 'SHA-09': 'PASS'})
+            self.assertEqual(report['objectives']['SHA-05']['finding'],
+                             'SHA256_KEYCHAIN_HMAC_VERIFIED')
+            self.assertNotIn('SHA-07', report['objectives'])
+            self.assertNotIn('SHA-08', report['objectives'])
+            report, _ = assess_sample(root, routes=False)
             self.assertEqual(report['objectives']['SHA-09']['status'], 'FAIL')
 
     def test_control_hmac_mismatch_blocks_all_stage_c_claims(self):
@@ -232,31 +256,30 @@ class StageCTests(unittest.TestCase):
             lab = driver.StageCLab(CASE / 'topology.yml', root, SPEC)
             driver.assess(report, lab, analysis, windows)
         self.assertEqual([report['objectives'][case]['status']
-                          for case in driver.CASES], ['BLOCKED'] * 5)
+                          for case in driver.CASES], ['BLOCKED'] * 3)
 
-    def test_execute_collects_all_evidence_with_md5_only_keychain(self):
+    def test_execute_fails_for_unexpected_sha06_authentication(self):
         windows, records = sample()
-        # A hypothetical IOS result: SHA256 with direct password, but only
-        # MD5 after removing the direct password. No claim about real IOS.
-        records = [
-            (timepoint, source, dest,
-             eigrp_packet(source, 'unused', auth_type=2, key_id=17)
-             if 180 <= timepoint < 340 else packet)
-            for timepoint, source, dest, packet in records]
+        records = [(timepoint, source, dest,
+                    eigrp_packet(source, 'unused', auth_type=2, key_id=17)
+                    if windows['sha06']['settled'] <= timepoint < windows['sha06']['end']
+                    else packet)
+                   for timepoint, source, dest, packet in records]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pcap_write(root / 'cisco-sha256-stage-c.pcap', records)
             lab = driver.StageCLab(CASE / 'topology.yml', root, SPEC)
-            for phase in ('sha05', 'sha06'):
-                (root / (phase + '-after-config-ce-config.log')).write_text(
-                    'authentication key-chain OE05SHA\n' +
-                    ('authentication mode hmac-sha-256 0 LabSHA256Secret\n'
-                     if phase == 'sha05' else ''))
+            write_configs(root)
+            phases_called = []
+
             def phase_stub(phases, name, action=None, family='ipv4'):
+                phases_called.append(name)
                 phases[name] = windows[name]
+
             def ipv6_routes():
                 return {'oe': ['2001:db8:4473:ff::2/128'],
                         'ce': ['2001:db8:4473:ff::1/128']}
+
             report = {'objectives': {}}
             with mock.patch.object(lab, 'deploy', return_value='openeigrp:mock'), \
                  mock.patch.object(lab, 'ce_cli', return_value='Cisco IOS XE 17.03.06'), \
@@ -265,42 +288,50 @@ class StageCTests(unittest.TestCase):
                  mock.patch.object(lab, 'direct_ipv6'), \
                  mock.patch.object(lab, 'phase', side_effect=phase_stub), \
                  mock.patch.object(lab, 'ipv6_ready', side_effect=ipv6_routes), \
-                 mock.patch.object(lab, 'peer_address', side_effect=lambda role, family: CISCO6 if role == 'oe' else OE6), \
+                 mock.patch.object(lab, 'peer_address', side_effect=lambda role, family:
+                                   CISCO6 if role == 'oe' else OE6), \
                  mock.patch.object(lab, 'collect'), \
                  mock.patch.object(driver.capture, 'start'), \
                  mock.patch.object(driver.capture, 'stop'), \
                  mock.patch.object(driver.time, 'sleep'), \
-                 mock.patch.object(driver.time, 'time', side_effect=[340, 341, 370]):
+                 mock.patch.object(driver.time, 'time', side_effect=[220, 221, 250]):
                 passed = driver.execute(lab, report, SPEC)
             self.assertFalse(passed)
+            self.assertEqual(phases_called, ['baseline', 'sha05', 'sha06'])
             self.assertEqual([report['objectives'][case]['status']
-                              for case in driver.CASES],
-                             ['PASS', 'PASS', 'BLOCKED', 'BLOCKED', 'PASS'])
+                              for case in driver.CASES], ['PASS', 'FAIL', 'PASS'])
             self.assertEqual(report['objectives']['SHA-06']['finding'],
-                             'MD5_KEYCHAIN_WIRE')
-            self.assertEqual(report['objectives']['SHA-07']['finding'],
-                             'SHA256_MODE_NOT_RETAINED')
+                             'UNEXPECTED_SHA06_WIRE_OR_CONFIG')
             self.assertTrue((root / 'sha256-stage-c-wire.json').is_file())
             self.assertTrue((root / 'ipv6-sources.log').is_file())
 
-    def test_late_sha256_keychain_candidate_blocks_receive_claims(self):
-        windows, records = sample()  # SHA-06/07/08 use SHA256 key 17
+    def test_sha05_invalid_hmac_fails_even_with_valid_tlv_and_checksum(self):
+        _, records = sample()
+        for i, (when, src, dst, _) in enumerate(records):
+            if when == 145:
+                records[i] = (when, src, dst,
+                              eigrp_packet(src, 'incorrect', key_id=17,
+                                           chain_secret=SPEC['keys'][17]))
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pcap_write(root / 'sha256.pcap', records)
-            analysis = driver.analyze(root / 'sha256.pcap', windows, SPEC, CISCO6)
-            lab = driver.StageCLab(CASE / 'topology.yml', root, SPEC)
-            for name in ('sha05', 'sha06'):
-                (root / (name + '-after-config-ce-config.log')).write_text(
-                    'authentication key-chain OE05SHA\n' +
-                    ('authentication mode hmac-sha-256 0 LabSHA256Secret\n'
-                     if name == 'sha05' else ''))
-            report = {'objectives': {}, 'ipv6_routes': {'oe': ['2001:db8:4473:ff::2/128'],
-                                                       'ce': ['2001:db8:4473:ff::1/128']}}
-            driver.assess(report, lab, analysis, windows)
-        self.assertEqual(report['objectives']['SHA-07']['status'], 'BLOCKED')
-        self.assertEqual(report['objectives']['SHA-08']['status'], 'BLOCKED')
-        self.assertIn('POTENTIAL_SHA256_KEYCHAIN_PROFILE', report['keychain_classification'])
+            report, analysis = assess_sample(Path(tmp), records)
+        self.assertEqual(analysis['phases']['sha05']['packets_with_valid_checksum'], 3)
+        self.assertEqual(analysis['phases']['sha05']['verified_keychain_hmacs'], 2)
+        self.assertEqual(report['objectives']['SHA-05']['status'], 'FAIL')
+        self.assertEqual(report['objectives']['SHA-06']['status'], 'PASS')
+        self.assertEqual(report['objectives']['SHA-09']['status'], 'PASS')
+
+    def test_sha05_requires_cisco_retained_mode_and_keychain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report, _ = assess_sample(Path(tmp), config={'sha05_chain': False})
+        self.assertEqual(report['objectives']['SHA-05']['status'], 'FAIL')
+
+    def test_sha06_requires_mode_removed_and_keychain_retained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report, _ = assess_sample(Path(tmp), config={'sha06_mode': True})
+        self.assertEqual(report['objectives']['SHA-06']['status'], 'FAIL')
+        with tempfile.TemporaryDirectory() as tmp:
+            report, _ = assess_sample(Path(tmp), config={'sha06_chain': False})
+        self.assertEqual(report['objectives']['SHA-06']['status'], 'FAIL')
 
     def test_probe_excludes_header_only_ack(self):
         packet = eigrp_packet(CISCO, SPEC['password'], auth_type=0)
@@ -311,19 +342,6 @@ class StageCTests(unittest.TestCase):
         event = sha.examine(header, CISCO, OE, 1, 1, SPEC['password'])
         self.assertEqual(driver.observed_profile([event])['packets'], 0)
 
-
-    def test_rollover_restores_sha256_before_key_lifetime_changes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            lab = driver.StageCLab(CASE / 'topology.yml', tmp, SPEC)
-            calls = []
-            with mock.patch.object(lab, 'try_ce', side_effect=lambda name, cmds:
-                                   calls.append((name, cmds)) or True), \
-                 mock.patch.object(lab, 'config'):
-                lab.rollover()
-            self.assertEqual(calls[0][0], 'sha07-restore-sha256-mode')
-            self.assertIn('authentication mode hmac-sha-256 0 LabSHA256Secret',
-                          calls[0][1])
-            self.assertTrue(any(name == 'sha07-lifetime-key18' for name, _ in calls))
 
     def test_ipv6_both_directions_reveal_uppercase_source_mismatch(self):
         windows, records = sample()
@@ -356,94 +374,17 @@ class StageCTests(unittest.TestCase):
         self.assertEqual(report['ipv6_hmac_sources'],
                          {'cisco': CISCO6, 'openeigrp': OE6})
 
-    def test_key_lifetime_requires_both_retained_auth_settings(self):
-        windows, records = sample()
+    def test_ipv6_missing_remote_routes_or_peer_digest_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pcap_write(root / 'sha256.pcap', records)
-            analysis = driver.analyze(root / 'sha256.pcap', windows, SPEC, CISCO6)
-            lab = driver.StageCLab(CASE / 'topology.yml', root, SPEC)
-            for phase in ('sha05', 'sha06'):
-                (root / (phase + '-after-config-ce-config.log')).write_text(
-                    'authentication key-chain OE05SHA\n' +
-                    ('authentication mode hmac-sha-256 0 LabSHA256Secret\n'
-                     if phase == 'sha05' else ''))
-            report = {'objectives': {}}
-            driver.assess(report, lab, analysis, windows)
-            self.assertEqual(report['objectives']['SHA-07']['finding'],
-                             'SHA256_MODE_NOT_RETAINED')
-            for name in ('sha07-before', 'sha07-after', 'sha08'):
-                snapshot = 'sha08-after-config' if name == 'sha08' else name + '-config'
-                (root / (snapshot + '-ce-config.log')).write_text(
-                    'authentication mode hmac-sha-256 0 LabSHA256Secret\n'
-                    'authentication key-chain OE05SHA\n')
-            driver.assess(report, lab, analysis, windows)
-            self.assertEqual(report['objectives']['SHA-07']['finding'],
-                             'NEEDS_CISCO_SHA256_KEYCHAIN_RECEIVE_PEER')
-            self.assertEqual(report['objectives']['SHA-07']['transmitted_key_ids'],
-                             {'sha07-before': {'17': 3}, 'sha07-after': {'17': 3}})
-            self.assertEqual(report['objectives']['SHA-08']['transmitted_key_ids'],
-                             {'sha08': {'17': 3}})
-
-    def test_sha08_uses_post_change_cisco_config_snapshot(self):
-        windows, records = sample()
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pcap_write(root / 'sha256.pcap', records)
-            analysis = driver.analyze(root / 'sha256.pcap', windows, SPEC, CISCO6)
-            lab = driver.StageCLab(CASE / 'topology.yml', root, SPEC)
-            for phase in ('sha05-after', 'sha06-after', 'sha07-before',
-                          'sha07-after'):
-                (root / (phase + '-config-ce-config.log')).write_text(
-                    'authentication mode hmac-sha-256 LabSHA256Secret\n'
-                    'authentication key-chain OE05SHA\n')
-            actual = root / 'sha08-after-config-ce-config.log'
-            actual.write_text('authentication mode hmac-sha-256 LabSHA256Secret\n'
-                              'authentication key-chain OE05SHA\n')
-            report = {'objectives': {}}
-            driver.assess(report, lab, analysis, windows)
-            self.assertEqual(report['objectives']['SHA-08']['finding'],
-                             'NEEDS_CISCO_SHA256_KEYCHAIN_RECEIVE_PEER')
-            self.assertEqual(report['objectives']['SHA-08']['transmitted_key_ids'],
-                             {'sha08': {'17': 3}})
-            # Missing mode must still block the key-lifetime interpretation.
-            actual.write_text('authentication key-chain OE05SHA\n')
-            driver.assess(report, lab, analysis, windows)
-            self.assertEqual(report['objectives']['SHA-08']['finding'],
-                             'SHA256_MODE_NOT_RETAINED')
-
-    def test_sha08_snapshot_name_matches_saved_configuration(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            lab = driver.StageCLab(CASE / 'topology.yml', tmp, SPEC)
-            with mock.patch.object(lab, 'try_ce', return_value=True), \
-                 mock.patch.object(lab, 'config') as config:
-                lab.invalidate_accept18()
-            config.assert_called_once_with('sha08-after-config')
-
-    def test_unauthenticated_lifetime_hellos_do_not_prove_rollover(self):
-        windows, records = sample()
-        records = [(when, src, dst,
-                    eigrp_packet(src, '', auth_type=0) if
-                    phase not in ('baseline', 'sha05', 'sha09') else packet)
-                   for phase in windows for when, src, dst, packet in records if
-                   windows[phase]['settled'] <= when < windows[phase]['end']]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pcap_write(root / 'sha256.pcap', records)
-            analysis = driver.analyze(root / 'sha256.pcap', windows, SPEC, CISCO6)
-            lab = driver.StageCLab(CASE / 'topology.yml', root, SPEC)
-            for name in ('sha05-after', 'sha06-after',
-                         'sha07-before', 'sha07-after', 'sha08-after'):
-                (root / (name + '-config-ce-config.log')).write_text(
-                    'authentication key-chain OE05SHA\n'
-                    'authentication mode hmac-sha-256 0 LabSHA256Secret\n')
-            report = {'objectives': {}}
-            driver.assess(report, lab, analysis, windows)
-            self.assertEqual(report['objectives']['SHA-07']['status'], 'BLOCKED')
-            self.assertEqual(report['objectives']['SHA-07']['finding'],
-                             'NO_SHA256_KEYCHAIN_TRAFFIC')
-            self.assertEqual(report['objectives']['SHA-08']['finding'],
-                             'NO_SHA256_KEYCHAIN_TRAFFIC')
+            report, _ = assess_sample(root)
+            self.assertEqual(report['objectives']['SHA-09']['status'], 'PASS')
+            _, records = sample()
+            records = [entry for entry in records if entry[1] != OE6]
+            report, _ = assess_sample(root, records)
+            self.assertEqual(report['objectives']['SHA-09']['status'], 'FAIL')
+            report, _ = assess_sample(root, routes=False)
+            self.assertEqual(report['objectives']['SHA-09']['status'], 'FAIL')
 
 
 if __name__ == '__main__':

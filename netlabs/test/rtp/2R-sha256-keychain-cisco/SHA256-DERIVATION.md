@@ -132,3 +132,71 @@ Before implementing OpenEIGRP SHA256 keychain support, ensure that:
 
 The formula itself can be implemented portably, but **this overlay contains
 only diagnostics and executable tests**, not an implementation change.
+
+## December 3, 2026: independent verification against four new live runs
+
+The original **unchanged** single-interface `csr1-sha256-keychain.pcap`
+files from these four Cisco-to-Cisco StormTrooper sessions are preserved in
+`netlabs/test/rtp/fixtures/sha256-cisco-keychain-20261203/`.
+
+| Test | Report ID suffix | Authenticated frames | Normal-secret HMAC matches | Alternative-secret HMAC matches |
+| --- | --- | ---: | ---: | ---: |
+| KC-05 receive accept lifetime | `mjnFpoYr` | 243 | 243 | 0 |
+| KC-04 unknown receive key ID | `KnKkn8VC` | 242 | 242 | 0 |
+| KC-06 17/18 rollover and RTP | `RBl10g9B` | 262 | 262 | 0 |
+| KC-03 wrong-secret recovery | `rYTCySwv` | 201 | 163 | 38 |
+| **Total** | | **948** | **910** | **38** |
+
+The 38 KC-03 frames are Cisco CSR2 Hellos transmitted while its key 17
+secret was deliberately changed to `LabSHA256Wrong17`. Every one matches
+when that alternate secret is used in the **same** derived HMAC formula.
+They do not match the normally configured `LabSHA256Key17`, as expected.
+There are **zero unexplained digests** across all four captures.
+
+These are captured authenticated frames, not counts of independent
+transactions. The original PCAPs include retransmissions and packets from
+both peers observed at one capture point, so both endpoints' captures are
+not added together. SHA256 authentication and EIGRP checksum verification
+can succeed on a packet that Cisco still correctly rejects because its key
+ID is not accepted or its accept lifetime is expired.
+
+Original PCAP fingerprints (SHA256):
+
+| Test | SHA256 of preserved PCAP |
+| --- | --- |
+| KC-05 | `fc45d88ecab0b9e9c385dec49b744136e53e8d36b526b817bd5bba357c6d355f` |
+| KC-04 | `4d315a81b5ca19e04fed81e4cd5390841bf21138177b9eed17db0a3852bb68f6` |
+| KC-06 | `e409b2f66c50690b911ea38a899ebffe07a5900257a968f002ba7783a5e8d446` |
+| KC-03 | `e16cb5d30dfb026a31a288ad1be9961bacda7fff696488b7864e230d3a2e0cf8` |
+
+Reproduce against preserved packets using the existing independent
+`cisco_sha256_keychain_derive.py` analyzer. For example:
+
+```sh
+python3 -m pytest -q \
+  netlabs/test/rtp/test_sha256_keychain_derive.py \
+  netlabs/test/rtp/test_sha256_keychain_c2c_captures.py
+```
+
+The new captured-PCAP regression test validates both Cisco sources, key IDs
+17 and 18, authenticated HELLO and UPDATE packets, the accept-lifetime
+control, key-ID mismatch, and the deliberate wrong-secret negative phase.
+It uses raw captured protocol-88 frames, not diagnostic JSON or synthetic
+packets. It makes **no** production authentication changes.
+
+For reproducible independent verification of the positive rollover capture:
+
+```sh
+cat > /tmp/oe05-sha256-lab.json <<'JSON'
+{"password":"LabSHA256Secret", "keys":{"17":"LabSHA256Key17", "18":"LabSHA256Key18"}}
+JSON
+python3 netlabs/common/cisco_sha256_keychain_derive.py \
+  --config /tmp/oe05-sha256-lab.json \
+  --pcap netlabs/test/rtp/fixtures/sha256-cisco-keychain-20261203/kc06-rollover.pcap \
+  --output /tmp/oe05-sha256-rollover.json
+```
+
+**Scope:** Observed Cisco IOS XE 17.03.06 IPv4 advanced keychain profile.
+No claim is made about the IPv6 keychain-specific profile, other IOS
+versions, or automatic clock-driven rollover. The earlier direct-password
+IPv4 and IPv6 verification is separate.

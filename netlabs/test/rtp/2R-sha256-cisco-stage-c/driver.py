@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: ISC
 # Copyright (C) 2026 Donnie V. Savage
-"""Diagnostic-only CSR1000v SHA256 keychain and IPv6 wire investigation.
+"""CSR1000v SHA256 keychain transmit and IPv6 interoperability tests.
 
 Capture precedes auth. Findings require original Cisco packet evidence and
 retained IOS configuration; rejected CLI is evidence, not a harness crash.
@@ -23,8 +23,9 @@ from interop import (Lab, CapturePrerequisiteError, command, require_packet_acce
                      rib_prefixes, result, write_report)
 import capture
 import sha256_stage_c_wire as sha256_wire
+from cisco_sha256_keychain_derive import verify as verify_keychain
 
-CASES = ('SHA-05', 'SHA-06', 'SHA-07', 'SHA-08', 'SHA-09')
+CASES = ('SHA-05', 'SHA-06', 'SHA-09')
 ROLES = ('oe', 'ce')
 CHAIN = 'OE05SHA'
 CISCO_VERSION = '17.03.06'
@@ -43,7 +44,7 @@ def validate(spec, topology):
             'unsupported address family/AS')
     require(spec.get('password') == 'LabSHA256Secret' and
             spec.get('keychain') == CHAIN and
-            spec.get('keys') == {17: 'LabSHA256Key17', 18: 'LabSHA256Key18'},
+            spec.get('keys') == {17: 'LabSHA256Key17'},
             'unexpected laboratory password or keychain')
     require(15 <= spec.get('probe_seconds', 0) <= 40, 'invalid capture dwell')
     require(tuple(spec.get('nodes', {})) == ROLES, 'incorrect router roles')
@@ -87,21 +88,22 @@ def observed_profile(events):
         'hmac_matches': [dict(secret=name, profile=hyp, count=count)
                          for (name, hyp), count in sorted(matches.items())],
         'packets_with_sha256': len(sha),
+        'verified_keychain_hmacs': sum(a.get('keychain_valid') is True for a in sha),
         'packets_with_valid_checksum': sum(p['checksum_ok'] for p in traffic),
         'raw_auth_tlvs': [{'pcap_record': p['pcap_record'], 'timestamp': p['timestamp'],
                            'opcode': p['opcode'], 'tlv_hex': p['auth']['tlv_hex'],
                            'auth_type': p['auth'].get('auth_type'),
                            'key_id': p['auth'].get('key_id'),
                            'sequence': p['auth'].get('auth_sequence'),
-                           'matches': p['auth'].get('candidate_matches', {})}
+                           'matches': p['auth'].get('candidate_matches', {}),
+                           'keychain_valid': p['auth'].get('keychain_valid')}
                           for p in traffic if p.get('auth') is not None],
     }
 
 
 def analyze(pcap, phases, spec, ipv6_source=None, oe_ipv6_source=None):
     """Independently evaluate every known disposable secret in each phase."""
-    candidates = {'direct': spec['password'],
-                  'key17': spec['keys'][17], 'key18': spec['keys'][18]}
+    candidates = {'direct': spec['password'], 'key17': spec['keys'][17]}
     records = []
     oe_ipv6 = []
     for index, timestamp, net in sha256_wire.packets(pcap):
@@ -124,6 +126,10 @@ def analyze(pcap, phases, spec, ipv6_source=None, oe_ipv6_source=None):
                 label: sha256_wire.examine(packet, source, dest, timestamp, index,
                                           secret)['auth']['matches']
                 for label, secret in candidates.items()}
+            if family == 4:
+                item['auth']['keychain_valid'] = verify_keychain(
+                    packet, source, spec['password'],
+                    {str(key): secret for key, secret in spec['keys'].items()})['valid']
         records.append(item)
     phase_result = {}
     for label, window in phases.items():
@@ -281,36 +287,6 @@ class StageCLab(Lab):
                 'no authentication mode hmac-sha-256'])
         self.config('sha06-after-config')
 
-    def rollover(self):
-        # SHA-06 deliberately disabled SHA256 mode. Restore it before testing
-        # key lifetimes; a keychain alone sent unauthenticated Hellos on IOS.
-        self.try_ce('sha07-restore-sha256-mode', [
-            'router eigrp SHA256TEST',
-            'address-family ipv4 unicast autonomous-system 4473',
-            'af-interface GigabitEthernet2',
-            f'authentication mode hmac-sha-256 0 {self.spec["password"]}'])
-        # Config-driven selection changes are observable even when IOS offers
-        # no scheduled SHA256 rollover. Do not claim timer-driven rollover.
-        self.try_ce('sha07-add-key18', ['key chain ' + CHAIN,
-                    'key 18', f'key-string {self.spec["keys"][18]}'])
-        self.try_ce('sha07-lifetime-key17', ['key chain ' + CHAIN, 'key 17',
-                    'send-lifetime 00:00:00 Jan 1 2020 infinite',
-                    'accept-lifetime 00:00:00 Jan 1 2020 infinite'])
-        self.try_ce('sha07-lifetime-key18', ['key chain ' + CHAIN, 'key 18',
-                    'send-lifetime 00:00:00 Jan 1 2020 infinite',
-                    'accept-lifetime 00:00:00 Jan 1 2020 infinite'])
-        self.config('sha07-before-config')
-
-    def expire_send17(self):
-        self.try_ce('sha07-expire-send17', ['key chain ' + CHAIN, 'key 17',
-                    'send-lifetime 00:00:00 Jan 1 2000 00:00:00 Jan 2 2000'])
-        self.config('sha07-after-config')
-
-    def invalidate_accept18(self):
-        self.try_ce('sha08-expire-accept18', ['key chain ' + CHAIN, 'key 18',
-                    'accept-lifetime 00:00:00 Jan 1 2000 00:00:00 Jan 2 2000'])
-        self.config('sha08-after-config')
-
     def direct_ipv6(self):
         password = self.spec['password']
         self.ce_config(['ipv6 unicast-routing', 'router eigrp SHA256TEST',
@@ -358,24 +334,6 @@ def assess(report, lab, analysis, phases):
     attempts = lab.attempts
     packets = analysis['phases']
 
-    def outcome(case, phase, cfg, *, needs_chain=True):
-        profile = packets.get(phase)
-        if profile is None:
-            objectives[case] = result('BLOCKED', reason=f'no {phase} capture interval')
-            return None
-        retained = 'authentication key-chain ' + CHAIN in cfg
-        direct = 'authentication mode hmac-sha-256 ' in cfg
-        finding = classify_keychain(profile, direct_retained=direct,
-                                    keychain_retained=retained) if needs_chain else None
-        if profile['packets'] < 2:
-            objectives[case] = result('FAIL', finding='INCONCLUSIVE_NO_TRAFFIC',
-                                      wire=profile)
-        else:
-            objectives[case] = result('PASS', finding=finding, wire=profile,
-                                      keychain_retained=retained,
-                                      direct_password_retained=direct)
-        return finding
-
     control = packets.get('baseline', {})
     if not (control.get('packets_with_sha256', 0) >= 2 and
             any(m['secret'] == 'direct' for m in control.get('hmac_matches', [])) and
@@ -387,61 +345,40 @@ def assess(report, lab, analysis, phases):
     report['control_wire'] = control
     cfg05 = (lab.artifacts / 'sha05-after-config-ce-config.log').read_text()
     cfg06 = (lab.artifacts / 'sha06-after-config-ce-config.log').read_text()
-    finding05 = outcome('SHA-05', 'sha05', cfg05)
-    finding06 = outcome('SHA-06', 'sha06', cfg06)
-    # Unsupported configurations must be reported as such, not as proof of
-    # any lifetime/receive behavior. Rejected commands remain in attempts.
-    # Reevaluate every post-keychain phase. A keychain SHA256 packet may
-    # appear only after a lifetime or key-selection change, not at SHA-06.
-    sha_profile = (finding05 in ('SHA256_KEYCHAIN_KEY_CANDIDATE',
-                                 'SHA256_UNEXPLAINED_DIGEST') or
-                   finding06 in ('SHA256_KEYCHAIN_KEY_CANDIDATE',
-                                  'SHA256_UNEXPLAINED_DIGEST',
-                                  'INCONCLUSIVE_DIRECT_REMAINS_ACTIVE') or
-                   any(packets.get(name, {}).get('packets_with_sha256', 0) > 0
-                       for name in ('sha07-before', 'sha07-after', 'sha08')))
-    for case, names in (('SHA-07', ('sha07-before', 'sha07-after')),
-                        ('SHA-08', ('sha08',))):
-        evidence = {n: packets.get(n) for n in names}
-        accepted = {k: v['accepted_by_cli'] for k, v in attempts.items()
-                    if k.startswith(case.lower().replace('-', ''))}
-        # A retained keychain does not enable SHA256 without authentication mode.
-        # Treat absent mode as a prerequisite failure, not evidence of rollover.
-        config = {}
-        for name in names:
-            # SHA-08 saves its post-change config under sha08-after-config.
-            snapshot = 'sha08-after-config' if name == 'sha08' else name + '-config'
-            path = lab.artifacts / (snapshot + '-ce-config.log')
-            config[name] = path.read_text() if path.is_file() else ''
-        if any(p is None or p['packets'] < 2 for p in evidence.values()):
-            objectives[case] = result('FAIL', finding='INCONCLUSIVE_NO_TRAFFIC',
-                                      wire=evidence, cli=accepted)
-        elif not all('authentication mode hmac-sha-256 ' in config[n] and
-                     'authentication key-chain ' + CHAIN in config[n]
-                     for n in names):
-            objectives[case] = result('BLOCKED', finding='SHA256_MODE_NOT_RETAINED',
-                wire=evidence, cli=accepted,
-                reason='must retain both SHA256 mode and keychain throughout key tests')
-        elif any(p['packets_with_sha256'] < 2 for p in evidence.values()):
-            objectives[case] = result('BLOCKED', finding='NO_SHA256_KEYCHAIN_TRAFFIC',
-                wire=evidence, cli=accepted,
-                reason='key lifetimes cannot be tested using unauthenticated packets')
-        elif sha_profile:
-            ids = {n: evidence[n]['key_ids'] for n in names}
-            objectives[case] = result('BLOCKED',
-                finding='NEEDS_CISCO_SHA256_KEYCHAIN_RECEIVE_PEER', wire=evidence,
-                cli=accepted, transmitted_key_ids=ids,
-                reason='transmitted key IDs do not establish receive acceptance or rollover')
-        else:
-            objectives[case] = result('BLOCKED',
-                finding='UNCLASSIFIED_SHA256_KEYCHAIN_WIRE', wire=evidence,
-                cli=accepted, reason='cannot establish keychain receive behavior')
+    # These checks test only what this Cisco/OpenEIGRP topology can prove.
+    # Cisco-to-Cisco KC-05 and KC-06 independently cover receive lifetimes
+    # and rollover; this scenario must neither fake nor block their results.
+    p05 = packets.get('sha05')
+    if p05 is None:
+        objectives['SHA-05'] = result('BLOCKED', reason='no sha05 capture interval')
+    else:
+        c05 = classify_keychain(p05,
+                                direct_retained='authentication mode hmac-sha-256 ' in cfg05,
+                                keychain_retained='authentication key-chain ' + CHAIN in cfg05)
+        valid05 = (p05['packets'] >= 2 and
+                   p05['packets_with_sha256'] == p05['packets'] == p05['auth_tlvs'] ==
+                   p05['packets_with_valid_checksum'] == p05['verified_keychain_hmacs'] and
+                   p05['key_ids'] == {'17': p05['packets']} and
+                   'authentication mode hmac-sha-256 ' in cfg05 and
+                   'authentication key-chain ' + CHAIN in cfg05)
+        objectives['SHA-05'] = result('PASS' if valid05 else 'FAIL',
+            finding='SHA256_KEYCHAIN_HMAC_VERIFIED' if valid05 else c05,
+            wire=p05)
+
+    p06 = packets.get('sha06')
+    if p06 is None:
+        objectives['SHA-06'] = result('BLOCKED', reason='no sha06 capture interval')
+    else:
+        valid06 = (p06['packets'] >= 2 and p06['auth_tlvs'] == 0 and
+                   p06['packets'] == p06['packets_with_valid_checksum'] and
+                   'authentication key-chain ' + CHAIN in cfg06 and
+                   'authentication mode hmac-sha-256 ' not in cfg06)
+        objectives['SHA-06'] = result('PASS' if valid06 else 'FAIL',
+            finding='NO_AUTH_TLV' if valid06 else 'UNEXPECTED_SHA06_WIRE_OR_CONFIG',
+            wire=p06)
     report['keychain_classification'] = (
-        'POTENTIAL_SHA256_KEYCHAIN_PROFILE_NEEDS_CISCO_PEER' if sha_profile else
-        'KEYCHAIN_NOT_CONFIGURED_OR_RETAINED' if finding05 == 'KEYCHAIN_NOT_RETAINED'
-        or finding06 == 'KEYCHAIN_NOT_RETAINED' else
-        'NON_SHA256_KEYCHAIN_WIRE_ON_TESTED_RELEASE'
-        if finding05 and finding06 else 'INCONCLUSIVE')
+        'SHA256_KEYCHAIN_HMAC_VERIFIED' if objectives['SHA-05']['status'] == 'PASS'
+        else 'UNVERIFIED_KEYCHAIN_TRANSMIT')
     report['keychain_cli_attempts'] = attempts
     evidence = packets.get('sha09')
     ipv6 = report.get('ipv6_routes')
@@ -455,7 +392,15 @@ def assess(report, lab, analysis, phases):
         verified = (evidence['packets_with_sha256'] >= 2 and
                     any(m['secret'] == 'direct' for m in evidence['hmac_matches']) and
                     evidence['packets'] == evidence['packets_with_valid_checksum'])
-        good = verified and ipv6 is not None
+        required_routes = {
+            role: lab.spec['nodes']['ce' if role == 'oe' else 'oe']['ipv6_route']
+            for role in ROLES}
+        routes_ok = isinstance(ipv6, dict) and all(
+            required_routes[role] in ipv6.get(role, []) for role in ROLES)
+        peer_ok = (peer.get('packets_with_sha256', 0) >= 2 and
+                   any(m['secret'] == 'direct' for m in peer.get('hmac_matches', [])) and
+                   peer.get('packets') == peer.get('packets_with_valid_checksum'))
+        good = verified and routes_ok and peer_ok
         cisco_upper = any(m['secret'] == 'direct' and
             m['profile'] == 'open-text-uppercase-ipv6/zero-checksum/full'
             for m in evidence['hmac_matches'])
@@ -502,9 +447,6 @@ def execute(lab, report, spec):
             lab.save('cisco-debug-start.log', 'optional debugging unavailable: ' + str(exc))
         lab.phase(phases, 'sha05', lab.attach_chain)
         lab.phase(phases, 'sha06', lab.remove_direct)
-        lab.phase(phases, 'sha07-before', lab.rollover)
-        lab.phase(phases, 'sha07-after', lab.expire_send17)
-        lab.phase(phases, 'sha08', lab.invalidate_accept18)
         phases['sha09'] = {'begin': time.time()}
         lab.direct_ipv6()
         phases['sha09']['settled'] = time.time()

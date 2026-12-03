@@ -7,7 +7,7 @@ KC-04 to stay within StormTrooper's fixed 25-minute scenario limit.
 Run:
 
 ```sh
-netlabs/tools/remote-uut.sh --local --scenario 2R-sha256-keychain-cisco-key-id
+netlabs/tools/remote-uut.sh --scenario 2R-sha256-keychain-cisco-key-id
 ```
 
 Capture begins before enabling EIGRP. Preserve original PCAPs, both Cisco
@@ -25,3 +25,5 @@ The independent keychain digest derivation is still unresolved unless the PCAP
 matches a tested candidate. A peer becoming unreachable during IOS
 configuration does not by itself prove key-ID/secret/expiry rejection; confirm
 sustained receiver behavior and the Cisco authentication logs.
+
+The Cisco-only scenario needs no OpenEIGRP image or `--local`.
