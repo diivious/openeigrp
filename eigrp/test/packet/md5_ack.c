@@ -44,7 +44,8 @@ void eigrp_nbr_holddown_update(eigrp_nbr_t *nbr)
 }
 bool eigrp_auth_material_available(const eigrp_intf_t *ei)
 {
-	return ei->params.auth_keychain != NULL;
+	return ei->params.auth_keychain != NULL
+	       || ei->params.auth_password != NULL;
 }
 uint16_t eigrp_checksum(const void *data, size_t len)
 {
@@ -217,7 +218,7 @@ int main(int argc, char **argv)
 	queue.count = 1;
 	test_ei = &ei;
 	test_nbr = &nbr;
-	assert(argc == 2);
+	assert(argc == 2 || argc == 3);
 	fixture = fopen(argv[1], "rb");
 	assert(fixture);
 	assert(fread(buf, 1, 20, fixture) == 20);
@@ -259,6 +260,49 @@ int main(int argc, char **argv)
 	ei.params.auth_keychain = NULL;
 	assert(!receive(&instance, buf, 20, false, true));
 	assert(hold_updates == 0);
+	if (argc == 3) {
+		/* Cisco IOS XE 17.03.06 SHA256 direct-password ACK from the
+		 * captured 2R-sha256-cisco run. An ACK has no authentication
+		 * TLV. */
+		fixture = fopen(argv[2], "rb");
+		assert(fixture);
+		assert(fread(buf, 1, 20, fixture) == 20);
+		assert(fgetc(fixture) == EOF);
+		fclose(fixture);
+		assert(ntohl(((struct eigrp_header *)buf)->ack) == 2);
+		ei.params.auth_type = EIGRP_AUTH_TYPE_SHA256;
+		ei.params.auth_password = "LabSHA256Secret";
+		assert(receive(&instance, buf, 20, false, true));
+		assert(hold_updates == 0);
+		assert(queue.tail == &pending);
+		buf[3] ^= 1;
+		assert(!receive(&instance, buf, 20, false, true));
+		buf[3] ^= 1;
+		assert(!receive(&instance, buf, 20, true, true));
+		assert(!receive(&instance, buf, 20, false, false));
+		packet_prepare(buf, 20, 2, 0, 0, EIGRP_OPC_HELLO);
+		assert(receive(&instance, buf, 20, false, true));
+		packet_prepare(buf, 20, 2, 0, 1, EIGRP_OPC_HELLO);
+		assert(!receive(&instance, buf, 20, false, true));
+		packet_prepare(buf, 20, 2, 1, 0, EIGRP_OPC_HELLO);
+		assert(!receive(&instance, buf, 20, false, true));
+		packet_prepare(buf, 21, 2, 0, 0, EIGRP_OPC_HELLO);
+		assert(!receive(&instance, buf, 21, false, true));
+		packet_prepare(buf, 20, 0, 0, 0, EIGRP_OPC_HELLO);
+		assert(!receive(&instance, buf, 20, false, true));
+		packet_prepare(buf, 20, 2, 0, 0, EIGRP_OPC_UPDATE);
+		assert(!receive(&instance, buf, 20, false, true));
+		packet_prepare(buf, 20, 2, 0, 0, EIGRP_OPC_HELLO);
+		nbr.state = EIGRP_NEIGHBOR_DOWN;
+		assert(!receive(&instance, buf, 20, false, true));
+		nbr.state = EIGRP_NEIGHBOR_UP;
+		ei.params.auth_password = NULL;
+		assert(!receive(&instance, buf, 20, false, true));
+		ei.params.auth_keychain = "keychain-only";
+		assert(!receive(&instance, buf, 20, false, true));
+		assert(hold_updates == 0);
+		puts("Cisco SHA256 bare ACK ingress passed");
+	}
 	pthread_mutex_destroy(&instance.peer_lock);
 	puts("Cisco MD5 bare ACK ingress passed");
 	return 0;

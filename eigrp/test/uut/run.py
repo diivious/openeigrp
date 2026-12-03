@@ -232,7 +232,7 @@ PACKET_GROUP_KEYS = {"source_uut", "destination_uut", "source_interface", "desti
 STEP_FIELDS = {
     "link-up": {"uut", "interface"}, "link-down": {"uut", "interface"},
     "interface-config": {"uut", "interface", "operation", "value"},
-    "validate-interface": {"uut", "interface", "config", "runtime", "auth_mode", "auth_material", "next_hop_self", "split_horizon", "bandwidth_percent", "timeout"},
+    "validate-interface": {"uut", "interface", "config", "runtime", "auth_mode", "auth_material", "next_hop_self", "split_horizon", "bandwidth_percent", "output_q", "reliable_q", "timeout"},
     "clear-neighbors": {"uut", "target", "soft"},
     "clear-topology": {"uut", "prefix"},
     "clear-events": {"uut"},
@@ -366,7 +366,7 @@ def validate_scenario(s):
             for k in ("config","runtime","auth_material","next_hop_self","split_horizon"):
                 if k in arg and type(arg[k]) is not bool:
                     raise SpecError(f"{where}: {k} must be boolean")
-            for k in ("auth_mode","bandwidth_percent"):
+            for k in ("auth_mode","bandwidth_percent","output_q","reliable_q"):
                 if k in arg: _count(arg[k], f"{where}.{k}")
             if "timeout" in arg and (type(arg["timeout"]) not in (float,int) or arg["timeout"] <= 0):
                 raise SpecError(f"{where}: invalid timeout")

@@ -379,3 +379,67 @@ def test_terminal_stop_still_fails_on_real_transmit_errors(monkeypatch, tmp_path
     with pytest.raises(RuntimeError, match="unexpected wire transmit errors"):
         runner.run()
     assert order.index("wire-close") < order.index("router-stop")
+
+
+def test_validate_interface_waits_for_output_and_reliable_drain():
+    """A nonempty output queue is not equivalent to an outstanding RTP ACK."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "eigrp_uut_md5_queue_runner", Path(__file__).resolve().parents[1] / "run.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    runner = module.Runner({}, {}, Path("."))
+
+    class FakeNode:
+        calls = 0
+
+        def state(self):
+            self.calls += 1
+            return {"interfaces": [{"interface": "lan0", "runtime": True,
+                                    "output_q": 1 if self.calls == 1 else 0,
+                                    "reliable_q": 0}]}
+
+    node = FakeNode()
+    runner.nodes["r2"] = node
+    runner.step("validate-interface", {"uut": "r2", "interface": "lan0",
+                                       "output_q": 0, "reliable_q": 0,
+                                       "timeout": 1})
+    assert node.calls >= 2
+
+
+def test_validate_interface_rejects_permanently_nonempty_queue():
+    import importlib.util
+    import pytest
+    spec = importlib.util.spec_from_file_location(
+        "eigrp_uut_md5_queue_stuck", Path(__file__).resolve().parents[1] / "run.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    runner = module.Runner({}, {}, Path("."))
+
+    class FakeNode:
+        def state(self):
+            return {"interfaces": [{"interface": "lan0", "runtime": True,
+                                    "output_q": 1, "reliable_q": 0}]}
+
+    runner.nodes["r2"] = FakeNode()
+    with pytest.raises(AssertionError, match="validate-interface mismatch"):
+        runner.step("validate-interface", {"uut": "r2", "interface": "lan0",
+                                           "output_q": 0, "reliable_q": 0,
+                                           "timeout": 0.15})
+
+
+def test_validate_interface_queue_values_are_nonnegative_integers():
+    import importlib.util
+    import pytest
+    spec = importlib.util.spec_from_file_location(
+        "eigrp_uut_md5_queue_schema", Path(__file__).resolve().parents[1] / "run.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    scenario = {"schema": "eigrp-uut-test/v1", "topology": "ipv4-md5-mixed-lan.yaml",
+                "steps": [{"validate-interface": {"uut": "r2", "interface": "lan0",
+                                                  "output_q": 0, "reliable_q": 0}}]}
+    assert module.validate_scenario(scenario)["steps"] == scenario["steps"]
+    for invalid in (-1, True, 1.25):
+        scenario["steps"][0]["validate-interface"]["output_q"] = invalid
+        with pytest.raises(module.SpecError):
+            module.validate_scenario(scenario)

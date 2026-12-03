@@ -60,6 +60,12 @@ bool eigrp_sys_auth_key_lookup(const char *name, uint32_t *id, char *key,
 	return true;
 }
 
+bool eigrp_sys_auth_key_accept(const char *name, uint32_t id, char *key,
+			       size_t capacity)
+{
+	return id == 8 && eigrp_sys_auth_key_lookup(name, NULL, key, capacity);
+}
+
 /* Calls the real encoding/key-resolution path while simulating an ingress
  * caller holding peer_lock. No direct pointer reads escape the lock. */
 static void read_auth(void)

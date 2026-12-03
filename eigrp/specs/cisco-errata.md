@@ -98,15 +98,18 @@ rather than claiming Cisco compatibility for that case.
   sequence number. OpenEIGRP accepts MD5 key sequence zero only while the
   neighbor's stored MD5 authentication sequence remains zero. Once it has
   accepted a nonzero sequence, normal serial-number ordering continues;
-  SHA-256 sequence processing is unchanged. The Cisco zero-sequence profile
+  direct-password SHA-256 also permits Cisco zero-sequence packets under its
+  separately verified profile (OE-05). The Cisco zero-sequence profile
   provides no authentication-sequence replay protection.
 - **Header-only ACK:** Cisco transmits 20-byte EIGRP Hello packets with a
   nonzero ACK, zero RTP sequence and flags, and **no Authentication TLV**.
-  OpenEIGRP admits this narrowly shaped packet on an MD5 interface only
+  OpenEIGRP admits this narrowly shaped packet on an MD5 interface
   from an existing eligible unicast neighbor after normal packet framing
   and checksum checks. The AF-owned RTP logic still matches the ACK to an
   outstanding reliable sequence. It cannot establish a neighbor or refresh
-  the neighbor hold time, and the exception does not apply to SHA-256.
+  the neighbor hold time. A separately verified, restricted exception also
+  exists for Cisco direct-password SHA-256 (OE-05), but is not evidence
+  for SHA-256 keychain-only behavior.
   Matching a received ACK to an outstanding sequence is **not** cryptographic
   authentication: a source-spoofed, correctly sequenced ACK remains possible.
 
@@ -123,10 +126,10 @@ Do not try to fix these shortcomings by changing the shared MD5 calculation,
 rejecting zero-sequence Cisco packets, or requiring an Authentication TLV on
 Cisco's header-only ACKs: doing so breaks the demonstrated interoperability.
 Likewise, do **not** broaden the unauthenticated ACK exception to discovery,
-multicast, liveness, SHA-256, or arbitrary packets. An alternative hardened
-profile must be a separate, explicitly approved design with its own
-interoperability tests; it must not silently change the Cisco-compatible
-profile.
+multicast, liveness, unverified keychain-only SHA-256, or arbitrary
+packets. An alternative hardened profile must be a separate, explicitly
+approved design with its own interoperability tests; it must not silently
+change the Cisco-compatible profile.
 
 ### Regression evidence and qualification boundary
 
@@ -151,3 +154,39 @@ profile.
 longer than 16 octets, key rollover/lifetime edge cases, and all possible
 packet/TLV permutations. Revisit the observed rules only when new Cisco
 capture evidence and explicit project-owner approval justify doing so.
+
+### OE-05: SHA256 keychain on IOS XE 17.03.06
+
+Cisco-to-Cisco CSR1000v captures establish the IPv4 keychain profile when
+both the named HMAC-SHA256 direct password and keychain are configured:
+
+- SHA256 Authentication TLV length 56, algorithm 3, digest length 32.
+- The transmitted key ID comes from the current send keychain key (observed
+  17 and 18), rather than the direct-password-only ID 0.
+- The cryptographic sequence field was zero on the captured Cisco packets.
+- Independently verified HMAC key bytes are:
+  `keychain_secret + "\n" + direct_password + textual_source_IP`.
+  The input is the full EIGRP packet with checksum and digest field zeroed.
+  All 493 authenticated packets in the KC-05/KC-06 captures reproduced
+  using this construction (both sources and both key IDs).
+- The receiving Cisco peer selects a key by packet ID and enforces its
+  independent **accept** lifetime. Outgoing packets use a key whose **send**
+  lifetime is valid. Controlled key changes from 17 to 18 retained adjacency
+  and exchanged reliable route UPDATEs between the Cisco routers.
+- Cisco sends header-only RTP ACKs in this profile. OpenEIGRP's restricted
+  SHA256 ACK exception applies when the direct password is configured,
+  including the combination with a keychain. It does not authenticate ACKs.
+
+OpenEIGRP uses the host's `eigrp_sys_auth_key_lookup()` for the current send
+key and `eigrp_sys_auth_key_accept()` for the exact received ID and accept
+lifetime. Keychain-only SHA256 without a direct password is **not** treated
+as an established Cisco profile and must not silently fall back to
+unauthenticated EIGRP or a guessed HMAC. IPv6 SHA256 with a keychain and
+other IOS versions remain unverified. Explicit Goodbye ordering during
+credential reconfiguration remains a separate lifecycle item.
+
+Reference vector tests: `eigrp/test/packet/test_cisco_sha256_keychain.py`,
+using original packet records from
+`netlabs/test/rtp/2R-sha256-keychain-cisco/sha256-keychain-vectors.pcap`.
+The original Ethernet PCAP and independent verifier are retained separately
+from production auth processing.

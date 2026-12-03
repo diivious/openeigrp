@@ -93,18 +93,20 @@ static bool eigrp_packet_header_is_ack(const struct eigrp_header *header)
 	       && ntohl(header->sequence) == 0 && ntohl(header->ack) != 0;
 }
 
-/* Cisco MD5 peers use bare 20-byte Hello ACKs even when route packets
- * carry authentication. This is a wire exception, not an authenticated
- * Hello: ingress admits it only for an existing peer, and the AF-owned RTP
- * handler checks the outstanding sequence. It cannot refresh liveness. */
-static bool eigrp_packet_ack_md5_unkeyed(const eigrp_intf_t *ei,
-					 const struct eigrp_header *header,
-					 uint16_t length)
+/* Cisco MD5 and direct-password SHA256 peers use bare 20-byte Hello ACKs
+ * even when route packets carry authentication. Admit only an existing
+ * peer's unicast RTP ACK; it cannot refresh liveness. Keychain-only SHA256
+ * behavior is unverified and retains strict authentication. */
+static bool eigrp_packet_ack_unkeyed(const eigrp_intf_t *ei,
+				     const struct eigrp_header *header,
+				     uint16_t length)
 {
-	return ei && ei->params.auth_type == EIGRP_AUTH_TYPE_MD5
-	       && length == EIGRP_HEADER_LEN
+	return ei && length == EIGRP_HEADER_LEN
 	       && eigrp_packet_header_is_ack(header)
-	       && ntohl(header->flags) == 0;
+	       && ntohl(header->flags) == 0
+	       && (ei->params.auth_type == EIGRP_AUTH_TYPE_MD5
+		   || (ei->params.auth_type == EIGRP_AUTH_TYPE_SHA256
+		       && ei->params.auth_password));
 }
 
 static void
@@ -2672,7 +2674,7 @@ static int eigrp_packet_auth_header_validate(eigrp_intf_t *ei,
 	}
 
 	if (!auth_tlv) {
-		if (eigrp_packet_ack_md5_unkeyed(ei, eigrph, length))
+		if (eigrp_packet_ack_unkeyed(ei, eigrph, length))
 			return 0;
 		eigrp_log(
 			EIGRP_LOG_WARNING,
@@ -2852,7 +2854,7 @@ bool eigrp_packet_ingress_authenticate(eigrp_instance_t *instance,
 	/* Reject excess sources before spending work authenticating them. */
 	if (!nbr && !eigrp_nbr_admit_locked(ei))
 		goto done;
-	unkeyed_ack = eigrp_packet_ack_md5_unkeyed(ei, header, length);
+	unkeyed_ack = eigrp_packet_ack_unkeyed(ei, header, length);
 	if (unkeyed_ack) {
 		/* A bare ACK has no digest. Require a known unicast peer.
 		 * The retransmission queue is AF-owned, so do not inspect it
@@ -2866,7 +2868,7 @@ bool eigrp_packet_ingress_authenticate(eigrp_instance_t *instance,
 		goto done;
 	}
 
-	/* This admission bit includes the restricted unkeyed MD5 ACK case;
+	/* This admission bit includes the restricted unkeyed ACK case;
 	 * only the AF-owned ACK handler may consume its RTP sequence. */
 	input->ingress_authenticated = true;
 	input->ingress_neighbor_generation = nbr ? nbr->generation : 0;

@@ -180,9 +180,9 @@ int main(void)
 	assert(eigrp_auth_tlv_md5_encode(s, &ei) == 0);
 	eigrp_stream_free(s);
 
-	/* Direct-password SHA256 still uses ID zero, independent of the
-	 * configured (but ignored) keychain, and accepts that profile only. */
+	/* Direct-password SHA256 without a keychain uses ID zero. */
 	ei.params.auth_type = EIGRP_AUTH_TYPE_SHA256;
+	ei.params.auth_keychain = NULL;
 	ei.params.auth_password = "direct-sha-secret";
 	ei.address.address.afi = EIGRP_AFI_IPV4;
 	assert(inet_pton(AF_INET, "192.0.2.10", ei.address.address.bytes) == 1);
@@ -203,6 +203,16 @@ int main(void)
 	assert(!eigrp_check_sha256_digest(s, sha, &nbr,
 					  EIGRP_AUTH_UPDATE_FLAG));
 	assert(nbr.crypt_seqnum == before);
+	eigrp_stream_free(s);
+
+	/* Cisco SHA256 requires a direct password even when a keychain is
+	 * configured. A keychain without the password must fail closed. */
+	ei.params.auth_password = NULL;
+	ei.params.auth_keychain = "rollover";
+	keys[0].send = true;
+	s = eigrp_stream_create(128);
+	assert(s);
+	assert(eigrp_auth_tlv_sha256_encode(s, &ei) == 0);
 	eigrp_stream_free(s);
 
 	puts("authentication key ID rollover: PASS");

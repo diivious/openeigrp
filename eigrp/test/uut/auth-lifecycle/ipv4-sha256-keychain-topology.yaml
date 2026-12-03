@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: ISC
+# Copyright (C) 2026 Donnie V. Savage
+# The UUT's Unix keychain provider registers keys through MD5 bootstrap
+# interface settings. The scenario changes both routers to SHA256 before
+# validating authentication. MD5 is not part of the tested steady state.
+schema: eigrp-uut-topology/v1
+segments:
+  transit: {}
+routers:
+  r1:
+    asn: 4453
+    router_id: 10.255.0.1
+    interfaces:
+      eth0:
+        segment: transit
+        ipv4: 10.0.0.1/24
+        authentication: {mode: md5, keychain: OE05SHA, key: LabSHA256Key17, key_id: 17}
+    attached_networks:
+      - prefix: 10.1.0.1/24
+        interface: lan0
+  r2:
+    asn: 4453
+    router_id: 10.255.0.2
+    interfaces:
+      eth0:
+        segment: transit
+        ipv4: 10.0.0.2/24
+        authentication: {mode: md5, keychain: OE05SHA, key: LabSHA256Key17, key_id: 17}
+    attached_networks:
+      - prefix: 10.2.0.1/24
+        interface: lan0

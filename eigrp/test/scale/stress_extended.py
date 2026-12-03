@@ -71,7 +71,8 @@ def check_live(nodes, wire=None, broker=None):
 
 def wait_for(node, minimum: int, deadline: float, description: str,
              *, maximum: int | None = None, min_peers: int | None = None,
-             min_rib: int | None = None, max_rib: int | None = None):
+             min_rib: int | None = None, max_rib: int | None = None,
+             queues_empty: bool = False):
     last = None
     while time.monotonic() < deadline:
         remaining = deadline - time.monotonic()
@@ -80,12 +81,15 @@ def wait_for(node, minimum: int, deadline: float, description: str,
         if counts["TOPO"] >= minimum and (maximum is None or counts["TOPO"] <= maximum) \
                 and (min_peers is None or len(up) >= min_peers) \
                 and (min_rib is None or counts["RIB"] >= min_rib) \
-                and (max_rib is None or counts["RIB"] <= max_rib):
+                and (max_rib is None or counts["RIB"] <= max_rib) \
+                and (not queues_empty or (outputs and all(not oq and not rq
+                                                         for _, oq, rq in outputs))):
             print(f"  {description}: TOPO={counts['TOPO']} RIB={counts['RIB']} "
                   f"UP={len(up)} queues={outputs}", flush=True)
             return counts, up, outputs
         print(f"  {description}: waiting, TOPO={counts['TOPO']} RIB={counts['RIB']} "
-              f"UP={len(up)}", flush=True)
+              f"UP={len(up)}" + (f" queues={outputs}" if queues_empty else ""),
+              flush=True)
         time.sleep(1)
     raise AssertionError(f"{description}: route/peer state stalled; last={last}")
 

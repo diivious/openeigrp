@@ -114,7 +114,8 @@ int main(int argc, char **argv)
     assert(eigrp_check_md5_digest(s, auth, &nbr, EIGRP_AUTH_UPDATE_INIT_FLAG));
     assert(nbr.crypt_seqnum == 0);
 
-    /* SHA-256 must continue rejecting zero on discovery. */
+    /* Unverified keychain-only SHA256 retains its original zero rule.
+     * Direct-password SHA256 uses a separate captured Cisco fixture. */
     ei.params.auth_type = EIGRP_AUTH_TYPE_SHA256;
     assert(!eigrp_auth_discovery_sequence_accept(&nbr, header));
     eigrp_stream_free(s);

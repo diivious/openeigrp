@@ -34,7 +34,7 @@ def test_auth_md5_startup_withdraw_recover():
                 _, up, queues = scale.wait_for(
                     nodes["r2"], routes + 1, time.monotonic() + 30, label,
                     maximum=routes + 1, min_peers=1,
-                    min_rib=routes, max_rib=routes)
+                    min_rib=routes, max_rib=routes, queues_empty=True)
                 assert len(up) == 1
                 assert all(not oq and not rq for _, oq, rq in queues)
                 scale.check_live(nodes, broker=broker)
