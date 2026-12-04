@@ -1,0 +1,26 @@
+schema: openeigrp-live-sha256-diagnostic/v1
+name: 2R-sha256-cisco
+group: rtp
+platform: OpenEIGRP FRR and Cisco CSR1000v IOS XE 17.03.06
+asn: 4473
+family: ipv4
+password: LabSHA256Secret
+mismatch_password: LabSHA256Mismatch
+origin:
+  kind: veth
+  interface: shart0
+  peer: shart1
+diagnostics:
+  cisco_packet_debug: true
+nodes:
+  oe:
+    address: 10.44.53.1
+    neighbor: 10.44.53.2
+    router_id: 10.255.0.1
+    advertised: 198.18.253.1/32
+  ce:
+    address: 10.44.53.2
+    neighbor: 10.44.53.1
+    router_id: 10.255.0.2
+    advertised: 198.19.253.2/32
+objectives: [SHA-01, SHA-02, SHA-03, SHA-04]

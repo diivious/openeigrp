@@ -34,7 +34,11 @@ def test_source_prefixes_stay_in_disjoint_test_space():
 def test_md5_configuration_applies_authentication_before_interface_up():
     config = scale.router_config("r1", "10.41.0.1", source_count=3, md5=True)
     assert config.count("\nsource ") == 3
-    assert config.count("auth-md5 eth0 scale-test-keychain scale-test-only-secret") == 1
+    auth = next(line.split() for line in config.splitlines()
+                if line.startswith("auth-md5 "))
+    assert auth == ["auth-md5", "eth0", "scale-test-keychain",
+                    "scale-md5-secret", "7"]
+    assert len(auth[3]) == 16
     assert config.index("auth-md5 ") < config.index("up eth0")
     assert config.index("redistribute static") < config.index("up eth0")
 
@@ -91,3 +95,58 @@ def test_mcast_cr_capacity_selects_cr_or_full_backoff():
     assert scale.mcast_cr_exclusions_fit(289)
     assert not scale.mcast_cr_exclusions_fit(290)
     assert not scale.mcast_cr_exclusions_fit(300)
+
+
+def test_wait_for_queues_empty_waits_for_rtp_and_output_drain(monkeypatch):
+    """Routes and peers can be ready before the interface finishes sending."""
+    node = Mock()
+    ready = ({"TOPO": 4, "RIB": 3}, {"10.41.0.1"})
+    node.state_counts.side_effect = [
+        (*ready, [("eth0", 1, 0)]),
+        (*ready, [("eth0", 0, 1)]),
+        (*ready, [("eth0", 0, 0)]),
+    ]
+    monkeypatch.setattr(scale.time, "sleep", lambda _: None)
+    counts, peers, queues = scale.wait_for(
+        node, 4, scale.time.monotonic() + 5, "MD5 queue drain",
+        maximum=4, min_peers=1, min_rib=3, max_rib=3, queues_empty=True)
+    assert counts["RIB"] == 3 and len(peers) == 1
+    assert queues == [("eth0", 0, 0)]
+    assert node.state_counts.call_count == 3
+
+
+def test_wait_for_queues_empty_requires_matching_route_snapshot(monkeypatch):
+    node = Mock()
+    node.state_counts.side_effect = [
+        ({"TOPO": 4, "RIB": 3}, {"10.41.0.1"}, [("eth0", 1, 0)]),
+        ({"TOPO": 3, "RIB": 2}, {"10.41.0.1"}, [("eth0", 0, 0)]),
+        ({"TOPO": 4, "RIB": 3}, {"10.41.0.1"}, [("eth0", 0, 0)]),
+    ]
+    monkeypatch.setattr(scale.time, "sleep", lambda _: None)
+    scale.wait_for(node, 4, scale.time.monotonic() + 5, "MD5 stable snapshot",
+                   maximum=4, min_peers=1, min_rib=3, max_rib=3,
+                   queues_empty=True)
+    assert node.state_counts.call_count == 3
+
+
+def test_wait_for_queues_empty_fails_if_queue_never_drains(monkeypatch):
+    node = Mock()
+    node.state_counts.return_value = (
+        {"TOPO": 4, "RIB": 3}, {"10.41.0.1"}, [("eth0", 1, 0)])
+
+    class Clock:
+        current = 0.0
+
+        def monotonic(self):
+            self.current += 0.1
+            return self.current
+
+        def sleep(self, _):
+            pass
+
+    monkeypatch.setattr(scale, "time", Clock())
+    with pytest.raises(AssertionError, match=r"route/peer state stalled.*\('eth0', 1, 0\)"):
+        scale.wait_for(node, 4, 0.5, "MD5 stuck queue",
+                       maximum=4, min_peers=1, min_rib=3, max_rib=3,
+                       queues_empty=True)
+    assert node.state_counts.call_count > 0

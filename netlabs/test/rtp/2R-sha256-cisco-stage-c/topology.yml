@@ -1,0 +1,28 @@
+# Addressing only. EIGRP and authentication are configured after capture.
+name: eigrp-shac
+provider: clab
+
+defaults:
+  devices.frr.clab.image: ghcr.io/diivious/openeigrp-frr:0.5.0
+  devices.csr.clab.image: vrnetlab/vr-csr:17.03.06
+  devices.frr.clab.group_vars.netlab_config_exec: [ 'sleep 10' ]
+
+nodes:
+  oe:
+    device: frr
+    frr.daemons: [ eigrpd ]
+    loopback.ipv4: 10.255.0.1/32
+    loopback.ipv6: 2001:db8:4473:ff::1/128
+  csr:
+    device: csr
+    netlab_check_retries: 120
+    loopback.ipv4: 10.255.0.2/32
+    loopback.ipv6: 2001:db8:4473:ff::2/128
+
+links:
+- oe:
+    ipv4: 10.44.53.1/30
+    ipv6: 2001:db8:4473:1::1/64
+  csr:
+    ipv4: 10.44.53.2/30
+    ipv6: 2001:db8:4473:1::2/64

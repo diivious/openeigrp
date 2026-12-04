@@ -62,7 +62,7 @@ remote_run() {
             ;;
         uut-start)
             case "$3" in
-                2R-internal|2R-neighbor|3R-ack-loss|4R-feasibility) ;;
+                2R-internal|2R-neighbor|3R-ack-loss|4R-feasibility|2R-sha256-keychain-interop) ;;
                 *) return 2 ;;
             esac
             printf 'REPORT_ID=uut-%s\n' "$3"
@@ -146,8 +146,37 @@ grep -Fq 'regressions dual' "$MOCK_REMOTE_LOG"
 [[ ! -s "$MOCK_LOCAL_LOG" ]]
 echo 'PASS: --dual runs only DUAL unit and live cases'
 
+# Simulate the macOS BSD mktemp suffix behavior with two batches in the
+# same second. A .json suffix after Xs must not cause reused report names.
+mkdir -p "$tmp/bsd-bin"
+export REAL_MKTEMP="$(command -v mktemp)" REAL_DATE="$(command -v date)"
+cat >"$tmp/bsd-bin/mktemp" <<'BSDMKTEMP'
+#!/usr/bin/env bash
+for template in "$@"; do :; done
+case "$template" in
+    *-XXXXXXXX.json)
+        if [[ -e "$template" ]]; then
+            printf 'mktemp: %s: File exists\n' "$template" >&2
+            exit 1
+        fi
+        : >"$template"
+        printf '%s\n' "$template"
+        ;;
+    *) exec "$REAL_MKTEMP" "$@" ;;
+esac
+BSDMKTEMP
+cat >"$tmp/bsd-bin/date" <<'FIXEDDATE'
+#!/usr/bin/env bash
+if [[ "$*" == '-u +%Y%m%dT%H%M%SZ' ]]; then
+    printf '%s\n' '20261203T000000Z'
+else
+    exec "$REAL_DATE" "$@"
+fi
+FIXEDDATE
+chmod +x "$tmp/bsd-bin/mktemp" "$tmp/bsd-bin/date"
 : >"$MOCK_REMOTE_LOG"; : >"$MOCK_LOCAL_LOG"
-MOCK_FAILED_CASE=2R-neighbor bash "$client/netlabs/tools/remote-uut.sh" --all >"$tmp/all.log" 2>&1 || rc=$?
+PATH="$tmp/bsd-bin:$PATH" MOCK_FAILED_CASE=2R-neighbor \
+    bash "$client/netlabs/tools/remote-uut.sh" --all >"$tmp/all.log" 2>&1 || rc=$?
 [[ "${rc:-0}" != 0 ]]
 [[ $(grep -c 'run .*uut-start' "$MOCK_REMOTE_LOG") == 3 ]]
 [[ ! -s "$MOCK_LOCAL_LOG" ]]
@@ -183,7 +212,7 @@ cp "$first_report" "$client/logs/netlab/batch-all-20991231T235959Z-zzzzzzzz.json
 
 # Failed required infrastructure regressions block every live case.
 : >"$MOCK_REMOTE_LOG"; : >"$MOCK_LOCAL_LOG"
-if MOCK_REGRESSION_FAIL=infra \
+if PATH="$tmp/bsd-bin:$PATH" MOCK_REGRESSION_FAIL=infra \
         bash "$client/netlabs/tools/remote-uut.sh" --all >"$tmp/unit-fail.log" 2>&1; then
     echo 'FAIL: failed infrastructure gate launched live scenarios' >&2; exit 1
 fi
@@ -193,8 +222,13 @@ grep -Fq 'BLOCKED: live scenarios not started because regressions failed' "$tmp/
 gate_report="$(sed -n 's/^Batch report: //p' "$tmp/unit-fail.log")"
 if [[ ! -f "$gate_report" ]]; then
     echo 'FAIL: no batch result for gated run' >&2
+    cat "$tmp/unit-fail.log" >&2
     exit 1
 fi
+[[ "$first_report" != "$gate_report" ]] || {
+    echo 'FAIL: distinct batches reused a report path' >&2
+    exit 1
+}
 python3 - "$gate_report" <<'PYGATE'
 import json, sys
 from pathlib import Path
@@ -247,3 +281,66 @@ grep -Fq 'uut-start 2R-internal' "$MOCK_REMOTE_LOG"
 grep -Fq 'Running live scenario: 2R-internal [dual]' "$tmp/dual-legacy.log"
 grep -Fq 'regressions dual' "$MOCK_REMOTE_LOG"
 echo 'PASS: macOS-compatible legacy group discovery and DUAL dispatch'
+
+# A grouped interop scenario imports the existing Stage A driver. The real
+# remote transport uploads only the selected scenario unless dependencies are
+# explicitly staged. Reconstruct the exact uploaded file selection, then start
+# the real driver in isolation: this must fail if Stage A is omitted.
+interop=2R-sha256-keychain-interop
+mkdir -p "$client/netlabs/test/rtp/$interop"
+for name in driver.py scenario.yaml topology.yml; do
+    cp "$root/netlabs/test/rtp/$interop/$name" \
+        "$client/netlabs/test/rtp/$interop/$name"
+done
+: >"$MOCK_REMOTE_LOG"
+bash "$client/netlabs/tools/remote-uut.sh" --scenario "$interop" \
+    >"$tmp/interop.log" 2>&1
+python3 - "$root" "$MOCK_REMOTE_LOG" "$tmp/isolated" <<'PYSTAGE'
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+root, log, dest = map(Path, sys.argv[1:])
+entries = [line for line in log.read_text().splitlines()
+           if line.startswith('stage /home/netlab-data/runs/upload.')]
+assert len(entries) == 1, entries
+paths = entries[0].split()[2:]
+assert 'netlabs/test/rtp/2R-sha256-keychain-interop' in paths
+assert 'netlabs/test/rtp/2R-sha256-cisco' in paths, 'Stage A driver not uploaded'
+for relative in paths:
+    source = root / relative
+    target = dest / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_dir():
+        shutil.copytree(source, target, ignore=shutil.ignore_patterns('__pycache__'))
+    else:
+        shutil.copy2(source, target)
+case = dest / 'netlabs/test/rtp/2R-sha256-keychain-interop'
+proc = subprocess.run([sys.executable, str(case / 'driver.py'), '--help'],
+                      capture_output=True, text=True)
+assert proc.returncode == 0, proc.stderr
+assert '--scenario' in proc.stdout and '--topology' in proc.stdout
+# Load and validate the genuine keychain scenario from the isolated tree.
+import importlib.util
+import yaml
+module = importlib.util.spec_from_file_location('staged_interop', case / 'driver.py')
+driver = importlib.util.module_from_spec(module)
+module.loader.exec_module(driver)
+spec = yaml.safe_load((case / 'scenario.yaml').read_text())
+topology = yaml.safe_load((case / 'topology.yml').read_text())
+driver.validate(spec, topology)
+spec['key_string'] = 'WrongTestKey'
+try:
+    driver.validate(spec, topology)
+except AssertionError as exc:
+    assert 'lab keys' in str(exc), str(exc)
+else:
+    raise AssertionError('invalid test key passed validation')
+# A regression that stops staging Stage A must be detected, not ignored.
+shutil.rmtree(dest / 'netlabs/test/rtp/2R-sha256-cisco')
+proc = subprocess.run([sys.executable, str(case / 'driver.py'), '--help'],
+                      capture_output=True, text=True)
+assert proc.returncode != 0 and 'driver.py' in proc.stderr, proc.stderr
+PYSTAGE
+echo 'PASS: interop dependency staged and driver imports in isolated workspace'

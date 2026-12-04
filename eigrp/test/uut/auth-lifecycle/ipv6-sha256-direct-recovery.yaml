@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: ISC
+# Copyright (C) 2026 Donnie V. Savage
+# Native IPv6 direct-password SHA256: convergence, withdrawal and recovery.
+# Captured Cisco IPv6 source canonicalization is covered by packet tests.
+schema: eigrp-uut-test/v1
+topology: ../rtp-recovery/ipv6-packet.yaml
+name: ipv6-sha256-direct-password-recovery
+steps:
+  - start: all
+  - interface-config: {uut: r1, interface: default, operation: create}
+  - interface-config: {uut: r2, interface: default, operation: create}
+  - interface-config: {uut: r1, interface: default, operation: hmac, value: LabSHA256Secret}
+  - interface-config: {uut: r2, interface: default, operation: hmac, value: LabSHA256Secret}
+  - clear-neighbors: {uut: r1, target: all}
+  - clear-neighbors: {uut: r2, target: all}
+  - validate-interface: {uut: r1, interface: eth0, auth_mode: 3, auth_material: true}
+  - validate-interface: {uut: r2, interface: eth0, auth_mode: 3, auth_material: true}
+  - packet-mark: sha256-ipv6-matching
+  - validate-convergence:
+      timeout: 20
+      stable_for: 0.4
+      expect:
+        - neighbor: {uut: r1, neighbor: 'fe80::2', state: up, reliable_q: 0}
+        - neighbor: {uut: r2, neighbor: 'fe80::1', state: up, reliable_q: 0}
+        - route: {uut: r1, prefix: '2001:db8:2::/64', table: rib, next_hop: 'fe80::2'}
+        - route: {uut: r2, prefix: '2001:db8:1::/64', table: rib, next_hop: 'fe80::1'}
+  - validate-packet: {since: sha256-ipv6-matching, source_uut: r1, destination_uut: r2, opcode: hello, event: delivered, min: 1, timeout: 8}
+  - validate-packet: {since: sha256-ipv6-matching, source_uut: r2, destination_uut: r1, opcode: update, event: delivered, min: 1, timeout: 8}
+  - validate-packet: {since: sha256-ipv6-matching, source_uut: r1, destination_uut: r2, opcode: hello, event: delivered, group_by: auth_sequence, min_groups: 2, timeout: 12}
+  - checkpoint: sha256-ipv6-steady
+
+  - interface-config: {uut: r1, interface: default, operation: hmac, value: wrong-secret}
+  - clear-neighbors: {uut: r1, target: all}
+  - clear-neighbors: {uut: r2, target: all}
+  - validate-convergence:
+      timeout: 12
+      stable_for: 0.4
+      expect:
+        - neighbor: {uut: r1, neighbor: 'fe80::2', state: down}
+        - neighbor: {uut: r2, neighbor: 'fe80::1', state: down}
+        - route: {uut: r1, prefix: '2001:db8:2::/64', table: rib, present: false}
+        - route: {uut: r2, prefix: '2001:db8:1::/64', table: rib, present: false}
+  - checkpoint: sha256-ipv6-mismatched
+
+  - interface-config: {uut: r1, interface: default, operation: hmac, value: LabSHA256Secret}
+  - clear-neighbors: {uut: r1, target: all}
+  - clear-neighbors: {uut: r2, target: all}
+  - packet-mark: sha256-ipv6-recovery
+  - validate-convergence:
+      timeout: 20
+      stable_for: 0.4
+      expect:
+        - neighbor: {uut: r1, neighbor: 'fe80::2', state: up, reliable_q: 0}
+        - neighbor: {uut: r2, neighbor: 'fe80::1', state: up, reliable_q: 0}
+        - route: {uut: r1, prefix: '2001:db8:2::/64', table: rib, next_hop: 'fe80::2'}
+        - route: {uut: r2, prefix: '2001:db8:1::/64', table: rib, next_hop: 'fe80::1'}
+  - validate-packet: {since: sha256-ipv6-recovery, source_uut: r1, destination_uut: r2, opcode: update, event: delivered, min: 1, timeout: 8}
+  - checkpoint: sha256-ipv6-recovered
+  - stop: all

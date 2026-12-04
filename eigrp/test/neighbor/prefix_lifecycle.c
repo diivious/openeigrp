@@ -26,6 +26,16 @@ bool eigrp_sys_auth_key_lookup(const char *name, uint32_t *id, char *key,
 	return false;
 }
 
+bool eigrp_sys_auth_key_accept(const char *name, uint32_t id, char *key,
+			       size_t size)
+{
+	(void)name;
+	(void)id;
+	(void)key;
+	(void)size;
+	return false;
+}
+
 static void address_init(eigrp_addr_t *address, int afi, unsigned id)
 {
 	memset(address, 0, sizeof(*address));
@@ -55,7 +65,7 @@ static void run_lifecycle(int afi)
 	assert(pthread_cond_init(&eigrp.work_cond, NULL) == 0);
 	eigrp.tlv2_codec.encoder = eigrp_packet_encoder_safe;
 	eigrp.eiflist = eigrp_list_create();
-	eigrp.topology_table = eigrp_topology_table_create();
+	eigrp.topology_table = eigrp_topo_table_create();
 	eigrp.topology_changes = eigrp_list_create();
 	assert(eigrp.eiflist && eigrp.topology_table && eigrp.topology_changes);
 	ei.eigrp = &eigrp;
@@ -121,7 +131,7 @@ static void run_lifecycle(int afi)
 	eigrp_nbr_delete(nbr);
 	assert(ei.nbrs->count == 0);
 
-	eigrp_topology_table_delete(&eigrp, eigrp.topology_table);
+	eigrp_topo_table_delete(&eigrp, eigrp.topology_table);
 	eigrp_list_delete(&eigrp.topology_changes);
 	eigrp_list_delete(&ei.nbrs);
 	eigrp_list_delete(&eigrp.eiflist);

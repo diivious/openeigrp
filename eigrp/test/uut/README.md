@@ -60,6 +60,9 @@ Scenario operations in v1 are `start`, `stop`, `link-up`, `link-down`, `links-up
 `links-down`, `wait`, `packet-mark`, `validate-neighbor`, `validate-route`,
 `validate-packet`, `validate-convergence`, `source-route-add`,
 `source-route-remove`, `redistribute-add`, and `redistribute-remove`.
+`source-route-add` accepts an optional `gateway` with the same address family
+as `prefix`; it is delivered through the real static-source RIB and
+redistribution path for explicit forwarding next-hop tests.
 `links-up` / `links-down` issue a
 batched physical-event transition to multiple UUT interfaces, which is useful for
 full-mesh and shared-failure qualification. Packet marks let later phases require packets emitted after a
@@ -268,6 +271,9 @@ keychains fail closed. The portable authentication implementation is unchanged.
 
 The topology schema accepts optional per-interface `authentication` mappings,
 e.g. `authentication: {mode: md5, keychain: md5-lan, key: eigrprocks}`.
+The optional `key_id` defaults to 1. `auth-topology/md5-key-id-isolation.yaml`
+uses distinct IDs with the same secret to verify that mismatched key IDs cannot
+form an adjacency while matching IDs still converge.
 Negative neighbor expectations may specify `state: down, observe: N` to assert
 that no adjacency forms for the *whole* N-second interval, rather than only
 at one instant. These cases are also discovered by `make uut`.

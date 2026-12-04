@@ -87,8 +87,9 @@ struct eigrp_instance {
 	/* Process packet thread -> AF packet handoff.  The AF owns the consumer
 	 * thread and packet queue for its entire published runtime lifetime. */
 	pthread_mutex_t work_lock;
-	pthread_mutex_t peer_lock; /* Protects interface/neighbor publication
-				      and ingress auth. */
+	pthread_mutex_t
+		peer_lock; /* Protects interface/neighbor publication,
+			      ingress auth and runtime auth replacement. */
 	uint64_t next_neighbor_generation; /* Protected by peer_lock. */
 	pthread_cond_t work_cond;
 	pthread_t thread;
@@ -183,6 +184,7 @@ struct eigrp_instance {
 				       by last update*/
 	eigrp_list_t *topology_changes;
 
+	eigrp_prefix_descriptor_t *deferred_prefixes;
 	eigrp_packetizer_work_t *packetizer_head;
 	eigrp_packetizer_work_t *packetizer_tail;
 	size_t packetizer_count;
@@ -568,6 +570,8 @@ typedef struct eigrp_prefix_descriptor {
 	/* Direct table ownership for O(1) detachment of retired destinations.
 	 */
 	eigrp_table_node_t *table_node;
+	eigrp_prefix_descriptor_t *deferred_next;
+	eigrp_prefix_descriptor_t *retire_next;
 	bool limit_counted; /* Included in AF reachable-prefix accounting. */
 	bool retirement_queued; /* Once per packetizer work batch. */
 	eigrp_list_t *internal_routes, *external_routes, *rij;

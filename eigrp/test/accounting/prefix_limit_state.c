@@ -28,6 +28,16 @@ bool eigrp_sys_auth_key_lookup(const char *name, uint32_t *id, char *key,
 	return false;
 }
 
+bool eigrp_sys_auth_key_accept(const char *name, uint32_t id, char *key,
+			       size_t size)
+{
+	(void)name;
+	(void)id;
+	(void)key;
+	(void)size;
+	return false;
+}
+
 struct nbr_limit_view {
 	unsigned rows;
 	char status;
@@ -180,7 +190,7 @@ static void run(int family)
 	runtime.thread_running = true;
 	runtime.tlv2_codec.encoder = eigrp_packet_encoder_safe;
 	runtime.eiflist = eigrp_list_create();
-	runtime.topology_table = eigrp_topology_table_create();
+	runtime.topology_table = eigrp_topo_table_create();
 	runtime.topology_changes = eigrp_list_create();
 	interface.eigrp = &runtime;
 	interface.name = "test0";
@@ -225,7 +235,7 @@ static void run(int family)
 	check_nbr_limit_state(&runtime, NULL, 0, 0, false);
 
 	eigrp_packetizer_delete(&runtime);
-	eigrp_topology_table_delete(&runtime, runtime.topology_table);
+	eigrp_topo_table_delete(&runtime, runtime.topology_table);
 	eigrp_list_delete(&runtime.topology_changes);
 	eigrp_list_delete(&interface.nbrs);
 	eigrp_list_delete(&runtime.eiflist);

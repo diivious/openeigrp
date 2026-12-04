@@ -1,0 +1,39 @@
+{
+  "source_report": "uut-20261203T164708Z-VlqmubHf",
+  "software": "CSR1000v IOS XE 17.03.06",
+  "windows": {
+    "direct": {
+      "start": 1796316742.4931169,
+      "settled": 1796316787.2528543,
+      "end": 1796317021.5891159,
+      "observed_peers": {
+        "csr1": true,
+        "csr2": true
+      },
+      "observed_routes": {
+        "csr1": true,
+        "csr2": true
+      }
+    },
+    "matching": {
+      "start": 1796317513.773533,
+      "settled": 1796317569.4788723,
+      "end": 1796317831.236713,
+      "observed_peers": {
+        "csr1": true,
+        "csr2": true
+      },
+      "observed_routes": {
+        "csr1": true,
+        "csr2": true
+      }
+    }
+  },
+  "configs": {
+    "matching-csr1": "authentication mode hmac-sha-256 0 LabSHA256Secret\nauthentication key-chain OE05C2C",
+    "matching-csr2": "authentication mode hmac-sha-256 0 LabSHA256Secret\nauthentication key-chain OE05C2C",
+    "direct-csr1": "authentication mode hmac-sha-256 0 LabSHA256Secret",
+    "direct-csr2": "authentication mode hmac-sha-256 0 LabSHA256Secret"
+  },
+  "note": "Actual packet timings from the original capture. Phase state verified against original Cisco neighbor and RIB snapshots. The direct snapshot verified peer loopback0 routes; matching verified advertised loopback100 routes."
+}

@@ -42,6 +42,13 @@ void eigrp_reply_send_route(eigrp_instance_t *eigrp, eigrp_nbr_t *nbr,
 		nbr->ei ? nbr->ei->ifindex : 0,
 		route ? route->distance : prefix->distance, 0, 0);
 	work = eigrp_packetizer_work_create(EIGRP_OPC_REPLY);
+	if (!work) {
+		if (flags & EIGRP_PACKETIZER_WORK_F_OWN_ROUTE)
+			eigrp_topo_route_free(route);
+		if (flags & EIGRP_PACKETIZER_WORK_F_OWN_PREFIX)
+			eigrp_topo_pfx_free(prefix);
+		return;
+	}
 	work->nbr = nbr;
 	work->prefix = prefix;
 	work->route = route;
@@ -83,8 +90,14 @@ void eigrp_reply_receive(eigrp_instance_t *eigrp, eigrp_nbr_t *nbr,
 			continue;
 		}
 
-		prefix = eigrp_topology_table_lookup(eigrp->topology_table,
-						     &route->dest);
+		/* A decoded route can belong to an unsupported topology. */
+		if (!eigrp_topo_route_supported(route)) {
+			eigrp_topo_route_free(route);
+			continue;
+		}
+
+		prefix = eigrp_topo_table_lookup(eigrp->topology_table,
+						 &route->dest);
 		(void)eigrp_eventlog_msg_add(
 			eigrp, EIGRP_EVENTLOG_OPCODE_REPLY_RX, &route->dest,
 			route->distance,
@@ -99,18 +112,18 @@ void eigrp_reply_receive(eigrp_instance_t *eigrp, eigrp_nbr_t *nbr,
 				EIGRP_LOG_DEBUG,
 				"EIGRP REPLY: Neighbor(%s) sent unknown prefix %s",
 				eigrp_print_addr(&nbr->src), prefix_buf);
-			eigrp_topology_route_free(route);
+			eigrp_topo_route_free(route);
 			continue;
 		}
 		/* RFC 7868: a REPLY for a destination not in ACTIVE state is
 		 * acknowledged and discarded. */
 		if (prefix->state == EIGRP_FSM_STATE_PASSIVE) {
-			eigrp_topology_route_free(route);
+			eigrp_topo_route_free(route);
 			continue;
 		}
 		eigrp_route_descriptor_t *received_route = route;
 		eigrp_route_descriptor_t *topology_route =
-			eigrp_prefix_descriptor_lookup(prefix, nbr);
+			eigrp_topo_route_lookup(prefix, nbr);
 		bool free_received_route = false;
 
 		if (topology_route) {
@@ -153,7 +166,7 @@ void eigrp_reply_receive(eigrp_instance_t *eigrp, eigrp_nbr_t *nbr,
 		eigrp_fsm_event(&msg);
 
 		if (free_received_route || msg.transient_route)
-			eigrp_topology_route_free(received_route);
+			eigrp_topo_route_free(received_route);
 	}
 
 	/* REPLY processing can complete DUAL and queue further actions. */

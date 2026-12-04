@@ -55,7 +55,10 @@ def validate_topology(t):
             auth=i.get("authentication")
             if auth is not None:
                 if not isinstance(auth,dict): raise SpecError(f"{rn}.{name}.authentication must be a mapping")
-                check_keys(auth,{"mode","keychain","key"},f"{rn}.{name}.authentication")
+                check_keys(auth,{"mode","keychain","key","key_id"},f"{rn}.{name}.authentication")
+                key_id=auth.get("key_id",1)
+                if type(key_id) is not int or not 1 <= key_id <= 0xffffffff:
+                    raise SpecError(f"{rn}.{name}: authentication.key_id must be 1..4294967295")
                 if auth.get("mode")!="md5": raise SpecError(f"{rn}.{name}: only MD5 UUT authentication is supported")
                 for field in ("keychain","key"):
                     value=auth.get(field)
@@ -228,6 +231,8 @@ PACKET_GROUP_KEYS = {"source_uut", "destination_uut", "source_interface", "desti
                      "segment", "afi", "opcode", "multicast", "sequence", "auth_sequence", "ack", "cr", "event"}
 STEP_FIELDS = {
     "link-up": {"uut", "interface"}, "link-down": {"uut", "interface"},
+    "interface-config": {"uut", "interface", "operation", "value"},
+    "validate-interface": {"uut", "interface", "config", "runtime", "auth_mode", "auth_material", "next_hop_self", "split_horizon", "bandwidth_percent", "output_q", "reliable_q", "timeout"},
     "clear-neighbors": {"uut", "target", "soft"},
     "clear-topology": {"uut", "prefix"},
     "clear-events": {"uut"},
@@ -238,13 +243,13 @@ STEP_FIELDS = {
     "inbound-filter-config": {"uut", "prefix", "enabled"},
     "process-limit-clear": {"uut"}, "process-limit-expire": {"uut"}, "process-limit-reset-expire": {"uut"}, "process-limit-stale": {"uut"}, "process-limit-age": {"uut"}, "validate-process-limit": {"uut", "state", "restarts", "count", "restart_active", "reset_active", "penalty", "penalty_min", "penalty_max", "penalty_after_age", "timeout"},
     "redist-limit-clear": {"uut"}, "redist-limit-expire": {"uut"}, "validate-redist-limit": {"uut", "state", "restarts", "count", "restart_active", "reset_active", "penalty", "timeout"},
-    "source-route-add": {"uut", "prefix", "metric"}, "source-route-remove": {"uut", "prefix"},
+    "source-route-add": {"uut", "prefix", "metric", "gateway"}, "source-route-remove": {"uut", "prefix"},
     "redistribute-add": {"uut", "source", "seed"}, "redistribute-remove": {"uut", "source"},
     "redistribute-metric": {"uut", "bandwidth", "delay", "reliability", "load", "mtu", "reset"},
     "default-metric": {"uut", "bandwidth", "delay", "reliability", "load", "mtu", "reset"},
     "wait": {"seconds"}, "fault-add": {"name", "action", "source_uut", "destination_uut",
                "source_interface", "destination_interface", "segment", "afi", "multicast",
-               "opcode", "prefix", "sequence", "ack", "cr", "delay_ms", "copies", "count"},
+               "opcode", "prefix", "sequence", "ack", "cr", "delay_ms", "copies", "count", "topology_id"},
     "fault-remove": {"name"}, "validate-fault": {"name", "hits", "remaining", "timeout"},
     "validate-event": {"uut", "contains", "after", "min", "max", "timeout"},
     "validate-log": {"uut", "contains", "min", "timeout"},
@@ -339,7 +344,7 @@ def validate_scenario(s):
     if s.get("schema")!=TEST_SCHEMA: raise SpecError(f"scenario schema must be {TEST_SCHEMA}")
     if not isinstance(s.get("topology"),str) or not s["topology"]: raise SpecError("scenario.topology must name its topology YAML")
     if not isinstance(s.get("steps"),list) or not s["steps"]: raise SpecError("scenario.steps must be a non-empty list")
-    allowed={"start","stop","link-up","link-down","links-up","links-down","wait","packet-mark","fault-add","fault-remove","validate-fault","validate-neighbor","validate-accounting","validate-capability","validate-route","validate-packet","validate-retransmission","validate-retry","validate-convergence","validate-event","validate-log","clear-neighbors","clear-topology","clear-events","peer-limit","peer-limit-config","redist-limit-config","process-limit-config","inbound-filter-config","process-limit-clear","process-limit-expire","process-limit-reset-expire","process-limit-stale","process-limit-age","validate-process-limit","source-route-add","source-route-remove","redistribute-add","redistribute-remove","redistribute-metric","default-metric","redist-limit-clear","redist-limit-expire","validate-redist-limit","checkpoint"}
+    allowed={"start","stop","link-up","link-down","links-up","links-down","wait","packet-mark","fault-add","fault-remove","validate-fault","validate-neighbor","validate-interface","interface-config","validate-accounting","validate-capability","validate-route","validate-packet","validate-retransmission","validate-retry","validate-convergence","validate-event","validate-log","clear-neighbors","clear-topology","clear-events","peer-limit","peer-limit-config","redist-limit-config","process-limit-config","inbound-filter-config","process-limit-clear","process-limit-expire","process-limit-reset-expire","process-limit-stale","process-limit-age","validate-process-limit","source-route-add","source-route-remove","redistribute-add","redistribute-remove","redistribute-metric","default-metric","redist-limit-clear","redist-limit-expire","validate-redist-limit","checkpoint"}
     marks=set()
     for idx,step in enumerate(s["steps"],1):
         if not isinstance(step,dict) or len(step)!=1: raise SpecError(f"step {idx}: exactly one operation required")
@@ -352,8 +357,31 @@ def validate_scenario(s):
             marks.add(arg)
         elif op=="validate-capability": validate_capability_assertion(arg,where)
         elif op=="validate-neighbor": validate_neighbor_assertion(arg,where)
+        elif op == "validate-interface":
+            if not isinstance(arg,dict): raise SpecError(f"{where}: mapping required")
+            check_keys(arg, STEP_FIELDS[op], where)
+            if not all(isinstance(arg.get(k),str) and arg[k] for k in ("uut","interface")):
+                raise SpecError(f"{where}: uut and interface required")
+            if len(arg) == 2: raise SpecError(f"{where}: at least one assertion required")
+            for k in ("config","runtime","auth_material","next_hop_self","split_horizon"):
+                if k in arg and type(arg[k]) is not bool:
+                    raise SpecError(f"{where}: {k} must be boolean")
+            for k in ("auth_mode","bandwidth_percent","output_q","reliable_q"):
+                if k in arg: _count(arg[k], f"{where}.{k}")
+            if "timeout" in arg and (type(arg["timeout"]) not in (float,int) or arg["timeout"] <= 0):
+                raise SpecError(f"{where}: invalid timeout")
         elif op=="validate-accounting": validate_accounting_assertion(arg,where)
         elif op=="validate-route": validate_route_assertion(arg,where)
+        elif op=="source-route-add":
+            check_keys(arg, STEP_FIELDS[op], where)
+            if "gateway" in arg:
+                try:
+                    gateway = ipaddress.ip_address(arg["gateway"])
+                    prefix = ipaddress.ip_network(arg["prefix"], strict=False)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise SpecError(f"{where}: invalid gateway or prefix") from exc
+                if gateway.version != prefix.version:
+                    raise SpecError(f"{where}: gateway family must match prefix")
         elif op=="validate-packet": validate_packet_assertion(arg,where,marks)
         elif op=="validate-convergence":
             if not isinstance(arg,dict): raise SpecError(f"{where}: must be a mapping")
@@ -419,6 +447,18 @@ def validate_scenario(s):
                     "validate-event":("uut","contains"),
                     "validate-log":("uut","contains")}.get(op,())
             if any(k not in arg for k in needed): raise SpecError(f"{where}: missing required fields {needed}")
+            if op == "interface-config":
+                if not all(isinstance(arg.get(k),str) and arg[k] and not any(c.isspace() for c in arg[k])
+                           for k in ("uut","interface","operation")):
+                    raise SpecError(f"{where}: uut, interface and operation required")
+                valid = {"create", "delete", "replay", "md5", "hmac", "type7", "mode-reset", "keychain", "keychain-reset", "next-hop-self", "no-next-hop-self", "split-horizon", "no-split-horizon"}
+                if arg["operation"] not in valid:
+                    raise SpecError(f"{where}: invalid operation")
+                needs_value = arg["operation"] in ("hmac", "type7", "keychain")
+                if needs_value != ("value" in arg):
+                    raise SpecError(f"{where}: wrong value presence")
+                if needs_value and (not isinstance(arg["value"],str) or not arg["value"] or len(arg["value"]) > 32 or any(c.isspace() for c in arg["value"])):
+                    raise SpecError(f"{where}: invalid value")
             if op == "clear-neighbors":
                 target = arg.get("target", "all")
                 if not isinstance(target, str) or not target or any(c.isspace() for c in target):
@@ -570,7 +610,7 @@ class Node:
         rows=self.cmd("STATE",until="END"); st={"interfaces":[],"neighbors":[],"accounting":[],"topology":[],"paths":[],"rib":[],"source":[]}; current_prefix=None
         for row in rows:
             f=row.split("|"); typ=f[0]; kv=dict(part.split("=",1) for part in f[1:] if "=" in part)
-            if typ=="INTF": st["interfaces"].append({"interface":kv["name"],"runtime":kv["runtime_present"]=="1","shutdown":kv["shutdown"]=="1","peers":int(kv["peer_count"]),"output_q":int(kv["output_queue"]),"reliable_q":int(kv["reliable_queue"])})
+            if typ=="INTF": st["interfaces"].append({"interface":kv["name"],"config":kv["config_present"]=="1","runtime":kv["runtime_present"]=="1","shutdown":kv["shutdown"]=="1","auth_mode":int(kv["auth_mode"]),"auth_material":kv.get("auth_material")=="1","next_hop_self":kv["next_hop_self"]=="1","split_horizon":kv["split_horizon"]=="1","bandwidth_percent":int(kv["bandwidth_percent"]),"peers":int(kv["peer_count"]),"output_q":int(kv["output_queue"]),"reliable_q":int(kv["reliable_queue"])})
             elif typ=="NBR": st["neighbors"].append({"address":kv["address"],"interface":kv["interface"],"state":kv["state"],"runtime":kv["runtime_present"]=="1","reliable_q":int(kv["reliable_queue"]),"rto":int(kv["rto_ms"]),"srtt_valid":kv["srtt_valid"]=="1","srtt":int(kv["srtt_ms"]),"retransmissions":int(kv["retransmits"])})
             elif typ=="ACCOUNT": st["accounting"].append({"address":kv["address"],"interface":kv["interface"],"status":kv["status"],"prefix_count":int(kv["prefix_count"]),"restart_count":int(kv["restart_count"]),"restart_active":int(kv["restart_seconds"])>0,"reset_active":int(kv["reset_seconds"])>0})
             elif typ=="TOPO":
@@ -587,6 +627,13 @@ class Node:
         # result instead of declaring a live UUT dead under dense-mesh load.
         r=self.cmd(("UP" if up else "DOWN")+" "+ifname,timeout=10)
         if r!="RESULT|0": raise RuntimeError(f"{self.name}:{ifname}: link operation failed: {r}")
+    def interface_config(self, interface, operation, value=None):
+        command = f"INTF-CFG {interface} {operation}" + (f" {value}" if value else "")
+        result = self.cmd(command, timeout=10)
+        # A type-7 secret is intentionally retained but unsupported at runtime.
+        if result != "RESULT|0" and not (operation == "type7" and result == "RESULT|5"):
+            raise RuntimeError(f"{self.name}: interface configuration failed: {result}")
+
     def peer_limit(self, interface, neighbor, operation):
         result = self.cmd(f"LIMIT {interface} {neighbor} {operation}", timeout=10)
         if result != "RESULT|0":
@@ -663,8 +710,9 @@ class Node:
         if result != "RESULT|0":
             raise RuntimeError(f"{self.name}: redistribution penalty clear failed: {result}")
 
-    def source_route_change(self, prefix, add, metric=1):
-        command = (f"SOURCE-ADD {prefix} {metric}" if add
+    def source_route_change(self, prefix, add, metric=1, gateway=None):
+        command = (f"SOURCE-ADD {prefix} {metric}" +
+                   (f" {gateway}" if gateway else "") if add
                    else f"SOURCE-DEL {prefix}")
         result = self.cmd(command, timeout=10)
         if result != "RESULT|0":
@@ -745,7 +793,7 @@ class Runner:
             for name,i in r.get("interfaces",{}).items():
                 auth=i.get("authentication")
                 if auth:
-                    lines.append(f"auth-md5 {name} {auth['keychain']} {auth['key']}")
+                    lines.append(f"auth-md5 {name} {auth['keychain']} {auth['key']} {auth.get('key_id',1)}")
             for sm in r.get("summary_metrics",[]):
                 lines.append(f"summary-metric {ipaddress.ip_network(sm['prefix'],strict=False)} {int(sm['bandwidth'])} {int(sm['delay'])} {int(sm.get('reliability',255))} {int(sm.get('load',1))} {int(sm.get('mtu',1500))}")
             path=self.work/f"{rn}.conf"; path.write_text("\n".join(lines)+"\n"); self.nodes[rn]=Node(rn,path,str(self.work/"wire.sock"))
@@ -1024,7 +1072,8 @@ class Runner:
         elif op in ("source-route-add", "source-route-remove"):
             prefix = str(ipaddress.ip_network(arg["prefix"], strict=False))
             self.nodes[arg["uut"]].source_route_change(
-                prefix, op=="source-route-add", int(arg.get("metric", 1)))
+                prefix, op=="source-route-add", int(arg.get("metric", 1)),
+                arg.get("gateway"))
         elif op in ("redistribute-add", "redistribute-remove"):
             self.nodes[arg["uut"]].redistribute_change(
                 arg["source"], op=="redistribute-add", arg.get("seed", True))
@@ -1047,6 +1096,18 @@ class Runner:
             actual = capability_record(self.nodes[arg["uut"]].cmd("TECH", until="END", timeout=5))
             if not capability_matches(actual, arg):
                 raise AssertionError(f"UUT capabilities mismatch: actual={actual}, expected={arg}")
+        elif op=="interface-config":
+            self.nodes[arg["uut"]].interface_config(arg["interface"], arg["operation"], arg.get("value"))
+        elif op=="validate-interface":
+            last=[]
+            def matches():
+                nonlocal last
+                last=[row for row in self.nodes[arg["uut"]].state()["interfaces"]
+                      if row["interface"] == arg["interface"] and row["runtime"]]
+                return len(last)==1 and all(last[0].get(k)==v for k,v in arg.items()
+                    if k not in ("uut","interface","timeout"))
+            if not self.poller(.05).until(matches, float(arg.get("timeout",3))):
+                raise AssertionError(f"validate-interface mismatch: {arg} actual={last}")
         elif op=="validate-neighbor": self.expect("neighbor",arg)
         elif op=="validate-accounting": self.expect("accounting",arg)
         elif op=="validate-route": self.expect("route",arg)

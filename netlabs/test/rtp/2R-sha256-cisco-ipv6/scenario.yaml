@@ -1,0 +1,19 @@
+schema: openeigrp-cisco-sha256-ipv6-diagnostic/v1
+name: 2R-sha256-cisco-ipv6
+group: rtp
+platform: OpenEIGRP FRR and Cisco CSR1000v IOS XE 17.03.06
+asn: 4473
+password: LabSHA256Secret
+wrong_password: LabWrongSHA256Secret
+probe_seconds: 18
+# Attempt a second, compressed link-local form to distinguish a one-address
+# observation from a Cisco formatting pattern. IOS CLI rejection is BLOCKED.
+alternate_cisco_linklocal: FE80::12:ABCD
+nodes:
+  oe:
+    router_id: 10.255.0.1
+    ipv6_route: 2001:db8:4473:ff::1/128
+  ce:
+    router_id: 10.255.0.2
+    ipv6_route: 2001:db8:4473:ff::2/128
+objectives: [SHA-09-WIRE, SHA-09-ALT, SHA-09-INTEROP]

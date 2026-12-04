@@ -113,19 +113,24 @@ static eigrp_result_t accounting_cb(const eigrp_stat_nbr_limit_t *s, void *arg)
 }
 static eigrp_result_t intf_cb(const eigrp_intf_state_t *s, void *arg)
 {
+	eigrp_intf_t *ei =
+		s->interface_name && runtime
+			? eigrp_intf_lookup_by_name(runtime, s->interface_name)
+			: NULL;
 	(void)arg;
-	printf("INTF|name=%s|config_present=%u|runtime_present=%u|passive=%u|shutdown=%u|multicast_enabled=%u|auth_configured=%u|auth_mode=%u|bandwidth=%u|bandwidth_percent=%u|delay=%u|mtu=%u|hello_interval=%u|hold_time=%u|peer_count=%u|output_queue=%lu|reliable_queue=%lu|reliability=%u|load=%u|tlv1_peers=%u|tlv2_peers=%u|split_horizon=%u|next_hop_self=%u|hello_timer_running=%u|hello_timer_remaining=%u|unreliable_multicast_sent=%llu|reliable_multicast_sent=%llu|unreliable_unicast_sent=%llu|reliable_unicast_sent=%llu|multicast_exceptions=%llu|cr_packets_sent=%llu|retransmissions_sent=%llu\n",
+	printf("INTF|name=%s|config_present=%u|runtime_present=%u|passive=%u|shutdown=%u|multicast_enabled=%u|auth_configured=%u|auth_mode=%u|auth_material=%u|bandwidth=%u|bandwidth_percent=%u|delay=%u|mtu=%u|hello_interval=%u|hold_time=%u|peer_count=%u|output_queue=%lu|reliable_queue=%lu|reliability=%u|load=%u|tlv1_peers=%u|tlv2_peers=%u|split_horizon=%u|next_hop_self=%u|hello_timer_running=%u|hello_timer_remaining=%u|unreliable_multicast_sent=%llu|reliable_multicast_sent=%llu|unreliable_unicast_sent=%llu|reliable_unicast_sent=%llu|multicast_exceptions=%llu|cr_packets_sent=%llu|retransmissions_sent=%llu\n",
 	       s->interface_name ? s->interface_name : "-",
 	       s->config_present ? 1 : 0, s->runtime_present ? 1 : 0,
 	       s->passive ? 1 : 0, s->shutdown ? 1 : 0,
 	       s->multicast_enabled ? 1 : 0,
 	       s->authentication_configured ? 1 : 0, s->authentication_mode,
-	       s->bandwidth, s->bandwidth_percent, s->delay, s->mtu,
-	       s->hello_interval, s->hold_time, s->peer_count,
-	       s->output_queue_count, s->reliable_queue_count, s->reliability,
-	       s->load, s->tlv1_peer_count, s->tlv2_peer_count,
-	       s->split_horizon ? 1 : 0, s->next_hop_self ? 1 : 0,
-	       s->hello_timer_running ? 1 : 0, s->hello_timer_remaining,
+	       ei && eigrp_auth_material_available(ei) ? 1 : 0, s->bandwidth,
+	       s->bandwidth_percent, s->delay, s->mtu, s->hello_interval,
+	       s->hold_time, s->peer_count, s->output_queue_count,
+	       s->reliable_queue_count, s->reliability, s->load,
+	       s->tlv1_peer_count, s->tlv2_peer_count, s->split_horizon ? 1 : 0,
+	       s->next_hop_self ? 1 : 0, s->hello_timer_running ? 1 : 0,
+	       s->hello_timer_remaining,
 	       (unsigned long long)s->unreliable_multicast_sent,
 	       (unsigned long long)s->reliable_multicast_sent,
 	       (unsigned long long)s->unreliable_unicast_sent,
@@ -227,8 +232,8 @@ static void state_emit(void)
 		(void)eigrp_stat_accounting_iterate(&c, &total, accounting_cb,
 						    NULL);
 	}
-	(void)eigrp_topology_state_iterate(af, runtime, NULL, true, topo_pfx_cb,
-					   topo_route_cb, NULL);
+	(void)eigrp_topo_pfx_routes_iterate(af, runtime, NULL, true,
+					    topo_pfx_cb, topo_route_cb, NULL);
 	eigrp_unix_rib_route_walk(rib_cb, NULL);
 	eigrp_unix_rib_source_walk(source_cb, NULL);
 	{
@@ -377,13 +382,26 @@ static void events(void)
 
 /* Exercise the real host-RIB and redistribution targets, not an FSM shim. */
 static eigrp_result_t uut_source_route_change(const char *prefix_name,
-					      uint64_t metric, bool add)
+					      uint64_t metric, bool add,
+					      const char *gateway)
 {
 	eigrp_rib_route_t source = {0};
+	eigrp_rib_nexthop_t hop = {0};
+	int family;
 
 	source.prefix = prefix_parse(prefix_name);
 	source.redist.source.protocol = EIGRP_REDIST_PROTOCOL_STATIC;
 	source.metric = metric;
+	if (add && gateway && *gateway) {
+		family = source.prefix.address.afi == EIGRP_AFI_IPV4 ? AF_INET
+								     : AF_INET6;
+		if (inet_pton(family, gateway, hop.gateway.bytes) != 1)
+			return EIGRP_RESULT_INVALID_ARGUMENT;
+		hop.gateway_present = true;
+		hop.gateway.afi = source.prefix.address.afi;
+		source.nexthops = &hop;
+		source.nexthop_count = 1;
+	}
 	return add ? eigrp_unix_rib_source_route_update(&source)
 		   : eigrp_unix_rib_source_route_remove(&source);
 }
@@ -438,6 +456,70 @@ typedef struct uut_limit_args {
 	char address[128];
 	char operation[32];
 } uut_limit_args_t;
+
+/* UUT-only interface configuration operations run on the owning AF worker.
+ * All updates use the same semantic targets as the CLI adapters.
+ */
+typedef struct uut_intf_cfg_args {
+	char ifname[256];
+	char operation[32];
+	char value[256];
+} uut_intf_cfg_args_t;
+
+static eigrp_result_t uut_intf_cfg_update(eigrp_instance_t *e, void *arg)
+{
+	const uut_intf_cfg_args_t *request = arg;
+	eigrp_intf_context_t context = {
+		.address_family = af,
+		.config = eigrp_intf_config_read(af, request->ifname),
+		.runtime = eigrp_intf_lookup_by_name(e, request->ifname),
+	};
+	const char *op = request->operation;
+
+	if (!strcmp(op, "create"))
+		return eigrp_intf_config_create(af, request->ifname);
+	if (!strcmp(op, "delete"))
+		return eigrp_intf_config_delete(af, request->ifname);
+	if (!strcmp(op, "replay")) {
+		if (!context.runtime)
+			return EIGRP_RESULT_NOT_FOUND;
+		eigrp_intf_config_update(
+			context.runtime,
+			context.config ? context.config
+				       : eigrp_intf_config_read(af, "default"));
+		return EIGRP_RESULT_SUCCESS;
+	}
+	if (!context.config)
+		return EIGRP_RESULT_NOT_FOUND;
+	if (!strcmp(op, "md5"))
+		return eigrp_auth_mode_update(EIGRP_SET, &context,
+					      EIGRP_AUTHENTICATION_MD5, NULL);
+	if (!strcmp(op, "hmac") || !strcmp(op, "type7")) {
+		eigrp_auth_hmac_config_t hmac = {
+			.password = request->value,
+			.encryption_type = !strcmp(op, "type7") ? 7 : 0,
+		};
+		return eigrp_auth_mode_update(EIGRP_SET, &context,
+					      EIGRP_AUTHENTICATION_HMAC_SHA256,
+					      &hmac);
+	}
+	if (!strcmp(op, "mode-reset"))
+		return eigrp_auth_mode_update(EIGRP_RESET, &context, 0, NULL);
+	if (!strcmp(op, "keychain"))
+		return eigrp_auth_keychain_update(EIGRP_SET, &context,
+						  request->value);
+	if (!strcmp(op, "keychain-reset"))
+		return eigrp_auth_keychain_update(EIGRP_RESET, &context, NULL);
+	if (!strcmp(op, "next-hop-self"))
+		return eigrp_intf_nexthop_self_update(EIGRP_SET, &context);
+	if (!strcmp(op, "no-next-hop-self"))
+		return eigrp_intf_nexthop_self_update(EIGRP_RESET, &context);
+	if (!strcmp(op, "split-horizon"))
+		return eigrp_intf_split_horizon_update(EIGRP_SET, &context);
+	if (!strcmp(op, "no-split-horizon"))
+		return eigrp_intf_split_horizon_update(EIGRP_RESET, &context);
+	return EIGRP_RESULT_INVALID_ARGUMENT;
+}
 
 static eigrp_result_t uut_nbr_limit_update(eigrp_instance_t *e, void *arg)
 {
@@ -575,10 +657,8 @@ static eigrp_result_t uut_process_limit_config(eigrp_instance_t *e, void *arg)
 	if (result != EIGRP_RESULT_SUCCESS)
 		return result;
 	return request->maximum
-		       ? eigrp_topology_max_prefix_update(EIGRP_SET, &context,
-							  &limit)
-		       : eigrp_topology_max_prefix_update(EIGRP_RESET, &context,
-							  NULL);
+		       ? eigrp_topo_max_pfx_update(EIGRP_SET, &context, &limit)
+		       : eigrp_topo_max_pfx_update(EIGRP_RESET, &context, NULL);
 }
 
 static eigrp_result_t uut_process_limit_clear(eigrp_instance_t *e, void *arg)
@@ -720,7 +800,7 @@ static eigrp_result_t uut_clear_topology(eigrp_instance_t *e, void *arg)
 		prefix = prefix_parse(input->target);
 		request.destination = &prefix;
 	}
-	return eigrp_topology_clear(&context, &request, &affected);
+	return eigrp_topo_clear(&context, &request, &affected);
 }
 
 static eigrp_result_t uut_clear_eventlog(eigrp_instance_t *e, void *arg)
@@ -946,10 +1026,12 @@ static void load(const char *path)
 					die("interface delay", r);
 			} else if (!strcmp(op, "auth-md5")) {
 				char name[256], keychain[256], secret[256];
+				unsigned key_id;
 				eigrp_intf_context_t ic;
-				if (sscanf(line, "%*s %255s %255s %255s", name,
-					   keychain, secret)
-				    != 3)
+				if (sscanf(line, "%*s %255s %255s %255s %u",
+					   name, keychain, secret, &key_id)
+					    != 4
+				    || !key_id)
 					die("auth-md5 parse",
 					    EIGRP_RESULT_INVALID_ARGUMENT);
 				ic = (eigrp_intf_context_t){
@@ -966,7 +1048,7 @@ static void load(const char *path)
 						af, name);
 				}
 				if (!ic.runtime
-				    || eigrp_unix_keychain_add(keychain, 1,
+				    || eigrp_unix_keychain_add(keychain, key_id,
 							       secret)
 					       != EIGRP_RESULT_SUCCESS)
 					die("auth-md5 keychain",
@@ -1065,7 +1147,17 @@ int main(int argc, char **argv)
 			tech();
 		else if (!strcmp(verb, "EVENTS"))
 			events();
-		else if (!strcmp(verb, "UP")) {
+		else if (!strcmp(verb, "INTF-CFG")) {
+			uut_intf_cfg_args_t request = {0};
+			eigrp_result_t result = EIGRP_RESULT_INVALID_ARGUMENT;
+			if (sscanf(line, "%*s %255s %31s %255s", request.ifname,
+				   request.operation, request.value)
+			    >= 2)
+				result = eigrp_instance_message_call(
+					runtime, uut_intf_cfg_update, &request);
+			printf("RESULT|%d\n", (int)result);
+			fflush(stdout);
+		} else if (!strcmp(verb, "UP")) {
 			printf("RESULT|%d\n",
 			       (int)eigrp_unix_interface_up(ifname));
 			fflush(stdout);
@@ -1209,9 +1301,12 @@ int main(int argc, char **argv)
 		} else if (!strcmp(verb, "SOURCE-ADD")
 			   || !strcmp(verb, "SOURCE-DEL")) {
 			unsigned long long metric = 1;
+			char gateway[INET6_ADDRSTRLEN] = {0};
 			if (!strcmp(verb, "SOURCE-ADD")) {
-				if (sscanf(line, "%*s %*s %llu", &metric)
-				    != 1) {
+				int fields = sscanf(line, "%*s %*s %llu %45s",
+						    &metric, gateway);
+
+				if (fields < 1) {
 					puts("RESULT|invalid-metric");
 					fflush(stdout);
 					continue;
@@ -1220,7 +1315,7 @@ int main(int argc, char **argv)
 			printf("RESULT|%d\n",
 			       (int)uut_source_route_change(
 				       ifname, (uint64_t)metric,
-				       !strcmp(verb, "SOURCE-ADD")));
+				       !strcmp(verb, "SOURCE-ADD"), gateway));
 			fflush(stdout);
 		} else if (!strcmp(verb, "REDIST-DEFAULT")
 			   || !strcmp(verb, "REDIST-METRIC")) {
@@ -1232,11 +1327,13 @@ int main(int argc, char **argv)
 			    || sscanf(line, "%*s %u %u %u %u %u", &bw, &delay,
 				      &reliability, &load, &mtu)
 				       == 5) {
-				values.bandwidth = bw;
-				values.delay = delay;
-				values.reliability = reliability;
-				values.load = load;
-				values.mtu = mtu;
+				if (!reset) {
+					values.bandwidth = bw;
+					values.delay = delay;
+					values.reliability = reliability;
+					values.load = load;
+					values.mtu = mtu;
+				}
 				result = uut_redist_metric_update(
 					!strcmp(verb, "REDIST-DEFAULT"), reset,
 					&values);
